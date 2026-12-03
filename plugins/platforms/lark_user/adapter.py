@@ -455,7 +455,7 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         start = min(watermark if watermark is not None else now, now) - self.settings.poll.lookback
         items = await self._cli.search(chat_type="p2p" if source == "dm" else "group", start=_iso(start),
                                        at_me=source == "mention")
-        inbound = sorted(filter(None, (to_inbound(i, my_open_id=me.open_id, my_name=me.name) for i in items)),
+        inbound = sorted(filter(None, (to_inbound(i, my_open_id=me.open_id) for i in items)),
                          key=lambda m: m.created_at)
         ready: list[Inbound] = []
         for inb in inbound:

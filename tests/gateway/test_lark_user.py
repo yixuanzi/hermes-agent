@@ -281,13 +281,25 @@ async def test_at_all_is_ignored_unless_opted_in(lark):
     adapter, events = await opened(lark)
     lark.write(search_group=[at_all, mention])
     await adapter.poll_once("mention")
-    assert [(e.message_id, e.text) for e in events] == [("om_me", "look")]
+    assert [(e.message_id, e.text) for e in events] == [("om_me", "@Me Myself look")]
 
     lark.write(search_group=[])
     adapter2, events2 = await opened(lark, poll={"sources": {"mention": {"include_at_all": True}}})
     lark.write(search_group=[{**at_all, "message_id": "om_all2"}])
     await adapter2.poll_once("mention")
     assert [e.message_id for e in events2] == ["om_all2"]
+
+
+@pytest.mark.asyncio
+async def test_a_mention_keeps_who_it_addresses(lark):
+    # The agent answers for the user: dropping their @name would leave "@Bob who takes this?" read as
+    # a question to Bob, and would cut the head off any name that starts with theirs.
+    text = "@Bob @Me Myself who takes this? ask @Me Myselfie too"
+    adapter, events = await opened(lark)
+    lark.write(search_group=[msg("om_m", chat="oc_g1", chat_type="group", text=text,
+                                 mentions=[{"id": "ou_bob"}, {"id": "ou_me"}, {"id": "ou_myselfie"}])])
+    await adapter.poll_once("mention")
+    assert [e.text for e in events] == [text]
 
 
 @pytest.mark.asyncio

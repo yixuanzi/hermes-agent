@@ -47,13 +47,9 @@ def parse_create_time(value: Any) -> float:
     return 0.0
 
 
-def _strip_my_mention(text: str, my_name: str) -> str:
-    if my_name:
-        text = text.replace(f"@{my_name}", "")
-    return re.sub(r"[ \t]{2,}", " ", text).strip()
-
-
-def to_inbound(item: dict[str, Any], *, my_open_id: str, my_name: str) -> Optional[Inbound]:
+def to_inbound(item: dict[str, Any], *, my_open_id: str) -> Optional[Inbound]:
+    """The text keeps the user's own ``@name``: the agent answers for the user, so which of several
+    people a message addresses (``@Bob @user who takes this?``) is part of its meaning."""
     message_id = str(item.get("message_id") or "")
     chat_id = str(item.get("chat_id") or "")
     if not message_id or not chat_id:
@@ -71,7 +67,7 @@ def to_inbound(item: dict[str, Any], *, my_open_id: str, my_name: str) -> Option
         sender_type=str(sender.get("sender_type") or ""),
         sender_name=str(sender.get("name") or ""),
         tenant_key=str(sender.get("tenant_key") or ""),
-        text=_strip_my_mention(content, my_name) if mentions_me else content.strip(),
+        text=content.strip(),
         created_at=parse_create_time(item.get("create_time")),
         thread_id=str(item.get("thread_id") or ""),
         mentions_me=mentions_me,
