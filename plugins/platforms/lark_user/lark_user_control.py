@@ -13,6 +13,10 @@ memory for this gateway process; ``lark_user_overrides.py`` has the rules.
 Only the user the plugin speaks for may use it: a local session (CLI / TUI / desktop on this
 machine), or a Feishu/Lark sender whose union_id or open_id is that user's. A colleague who can
 talk to a shared bot cannot turn on replies under someone else's name.
+
+When a profile's adapter is down with an error (a config value it refuses, a lark-cli login that
+expired), the command answers with that error: the gateway drops an adapter whose connect failed
+for good, so the reason is kept here, per profile, until an adapter of that profile connects.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ USAGE = ("用法：/lark-user start（开启自动回复）| stop（关闭）| s
          "| reset [会话 ID]（重置这个私聊或群的全部会话；不带 ID 列出进行中的会话）"
          "| reply[.<项> <值> | --reset]（仅在内存中修改回复设置，重启后恢复配置文件）")
 _LIVE: weakref.WeakSet[Controllable] = weakref.WeakSet()
+_FAILED: dict[str, tuple[str, bool]] = {}  # profile -> (why its adapter is down, whether the gateway retries)
 
 
 class Controllable(Protocol):
@@ -37,12 +42,32 @@ class Controllable(Protocol):
     async def reply_option(self, path: str, value: str) -> str: ...
 
 
-def register_live(adapter: Controllable) -> None:
+def profile_key(profile: Optional[str]) -> str:
+    return (profile or "").strip() or "default"
+
+
+def register_live(adapter: Controllable, profile: Optional[str]) -> None:
     _LIVE.add(adapter)
+    _FAILED.pop(profile_key(profile), None)
 
 
 def unregister_live(adapter: Controllable) -> None:
     _LIVE.discard(adapter)
+
+
+def record_failure(profile: Optional[str], message: str, *, retryable: bool) -> None:
+    _FAILED[profile_key(profile)] = (message, retryable)
+
+
+def _not_running(profile: Optional[str]) -> str:
+    failure = _FAILED.get(profile_key(profile))
+    if failure is None:
+        return ("lark_user 没有在这个 gateway / profile 里运行。它只在 gateway 进程中运行："
+                "请确认 platforms.lark_user.enabled: true，并在连接到 gateway 的会话里使用此命令。")
+    message, retryable = failure
+    if retryable:
+        return f"⚠️ lark_user 暂时没有连上，gateway 会自动重试：\n{message}"
+    return f"❌ lark_user 没能启动，gateway 已暂停这个平台：\n{message}\n修正后执行 `hermes gateway restart`。"
 
 
 def conversation_list(chats: Mapping[str, list[Any]]) -> str:
@@ -76,8 +101,7 @@ async def lark_user_command(raw_args: str, source: Any = None) -> str:
         return USAGE
     adapter = next((a for a in list(_LIVE) if a.serves_profile(_profile_of(source))), None)
     if adapter is None:
-        return ("lark_user 没有在这个 gateway / profile 里运行。它只在 gateway 进程中运行："
-                "请确认 platforms.lark_user.enabled: true，并在连接到 gateway 的会话里使用此命令。")
+        return _not_running(_profile_of(source))
     if not adapter.is_owner(source):
         return "只有 lark_user 所代表的本人可以使用 /lark-user。"
     if verb == "start":

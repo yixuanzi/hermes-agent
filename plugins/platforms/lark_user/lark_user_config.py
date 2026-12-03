@@ -194,12 +194,17 @@ def _int(value: Any, default: int, key: str, minimum: int = 0) -> int:
 
 
 def _hours(value: Any, default: float, key: str) -> float:
+    """A bare number is hours (``4``, ``"0.5"``); otherwise a duration like the other keys take (``"4h"``, ``"30m"``)."""
     if value is None or value == "":
         return default
     try:
         hours = float(value)
     except (TypeError, ValueError):
-        raise SettingsError(f"{key} must be a number of hours (got {value!r})") from None
+        try:
+            hours = parse_duration(value, default) / 3600
+        except SettingsError:
+            raise SettingsError(f"{key} must be a number of hours or a duration such as 4h or 30m "
+                                f"(got {value!r})") from None
     if hours <= 0:
         raise SettingsError(f"{key} must be positive (got {hours})")
     return hours

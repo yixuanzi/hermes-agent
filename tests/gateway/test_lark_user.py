@@ -502,6 +502,18 @@ def test_reset_settings_are_validated():
     assert settings.for_chat("oc_x").daily_reset_at is None
 
 
+def test_context_hours_takes_a_number_of_hours_or_a_duration():
+    from plugins.platforms.lark_user.lark_user_config import SettingsError, load_settings
+
+    def hours(value):
+        return load_settings({"context": {"hours": value}}).defaults.context.hours
+
+    assert [hours(v) for v in (6, "6", 0.5, "4h", "90m", "1d")] == [6.0, 6.0, 0.5, 4.0, 1.5, 24.0]
+    for bad in ("soon", "0h", -1):
+        with pytest.raises(SettingsError, match="context.hours"):
+            hours(bad)
+
+
 # ── delivery ────────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -1306,6 +1318,28 @@ async def test_only_the_user_it_speaks_for_can_flip_the_switch(lark):
         await adapter.disconnect()
 
 
+@pytest.mark.asyncio
+async def test_lark_user_reports_why_the_profiles_adapter_could_not_start(lark):
+    from plugins.platforms.lark_user.lark_user_control import lark_user_command
+    broken, _ = make_adapter(lark, context={"hours": "soon"})
+    broken.set_owner_profile("parked")
+    assert not await broken.connect()
+    await broken.disconnect()  # what the gateway does to a failed connect before it drops the adapter
+    reply = await lark_user_command("status", source=_source(profile="parked"))
+    assert "context.hours" in reply and "hermes gateway restart" in reply and "enabled: true" not in reply
+    assert "没有在这个" in await lark_user_command("status", source=_source(profile="work"))  # per profile
+
+    fixed, _ = make_adapter(lark)
+    fixed.set_owner_profile("parked")
+    assert await fixed.connect()
+    try:
+        assert "已关闭" in await lark_user_command("status", source=_source(profile="parked"))
+    finally:
+        await fixed.disconnect()
+    # Connected once since: the old error is gone, and a clean stop leaves none behind.
+    assert "没有在这个" in await lark_user_command("status", source=_source(profile="parked"))
+
+
 
 # ── on-demand reset (/lark-user reset) ──────────────────────────────────────
 
@@ -1316,7 +1350,7 @@ def live():
     adapters = []
 
     def add(adapter):
-        register_live(adapter)
+        register_live(adapter, getattr(adapter, "_owner_profile", None))
         adapters.append(adapter)
 
     yield add

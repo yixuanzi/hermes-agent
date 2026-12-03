@@ -444,7 +444,7 @@ platforms:
 | `context.enabled` | bool / `false` | 是否开启群上下文。默认关闭。 |
 | `context.scope` | `recent` \| `thread` / `thread` | `recent`：只带群里最近的消息；`thread`：如果 @ 发生在话题里，再额外带上该话题的消息。 |
 | `context.limit` | int / `20`（1–50） | 最多带多少条群消息。 |
-| `context.hours` | 小时数 / `24` | 只带最近多少小时内的群消息。 |
+| `context.hours` | 小时数或时长 / `24` | 只带最近多少小时内的群消息。纯数字按小时算（`4`、`0.5`）；也可以写成时长（`4h`、`90m`、`1d`）。 |
 | `context.thread_limit` | int / `20`（0–50） | 最多带多少条话题消息，`0` 表示不带。 |
 | `context.msg_max_chars` | int / `1000` | 每条消息最多截取多少字，`0` 表示不截断。 |
 | `context.when` | `new_session` \| `always` / `new_session` | `new_session`：只在会话第一条消息时带上（之后会话本身已有记忆，节省 token；会话因 `idle_reset` / `daily_reset_at` 重新开始时也会带上）；`always`：每次 @ 都带上最新上下文。 |
@@ -614,7 +614,8 @@ platforms:
 | 启动报 "open policy without allow-all opt-in" | 设置了 `open` 策略但没有设置 `LARK_USER_ALLOW_ALL_USERS=true`。 |
 | 插件已连接，但完全不拉取、不回复 | 自动回复默认是关闭的。发送 `/lark-user status` 查看；gateway 重启后需要重新 `/lark-user start`。 |
 | 执行 `/lark-user` 提示“只有……本人可以使用” | 发命令的人不是 lark-cli（`hermes` 工作区）登录的用户。用本人账号发送，或在本机 TUI / 桌面端发送。 |
-| 执行 `/lark-user` 提示“没有在这个 gateway / profile 里运行” | 当前会话不在运行 lark_user 的 gateway 进程里（例如独立的 `hermes` CLI），或者会话属于另一个 profile，或者 `platforms.lark_user.enabled` 没开。 |
+| 执行 `/lark-user` 提示“❌ lark_user 没能启动”或“⚠️ 暂时没有连上” | 这个 profile 的 lark_user 连接失败，提示里就是具体原因（例如配置值不合法、lark-cli 登录过期）。“没能启动”需要修正后执行 `hermes gateway restart`；“暂时没有连上”gateway 会自动重试。 |
+| 执行 `/lark-user` 提示“没有在这个 gateway / profile 里运行” | 当前会话不在运行 lark_user 的 gateway 进程里（例如独立的 `hermes` CLI），或者会话属于另一个 profile，或者 `platforms.lark_user.enabled` 没开。lark_user 连接失败时不会出现这条，而是显示上面那条具体错误。 |
 | 有人发消息但没有回复 | 打开 DEBUG 日志后，每条被跳过的消息都会记录原因：`self` / `bot` / `not_mentioned` / `at_all` / `dm_policy` / `group_policy` / `external` / `stale` / `echo` / `chat_disabled` / `rate_limited`。 |
 | 回复慢 | 正常延迟是 15–30 秒（索引延迟 + 轮询周期）；群上下文还会再加约 4 秒。 |
 | 显示 `review_app_error` | 审核应用凭证错误或机器人未发布 / 不可用；或者没有拿到你的 union_id。检查第 2 节第 4 步。 |

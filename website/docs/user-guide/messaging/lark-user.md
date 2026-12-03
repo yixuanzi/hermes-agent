@@ -67,6 +67,9 @@ The switch lives in memory: every gateway start begins **off**. Only the user th
 for may flip it: a local session (CLI / TUI / desktop) or a Feishu/Lark sender with that user's
 union_id or open_id; anyone else is refused. Run it in a session served by the gateway that runs
 `lark_user` (a standalone `hermes` CLI process does not host it); it acts on the caller's profile.
+When that profile's `lark_user` could not connect (a config value it refuses, an expired `lark-cli`
+login), every `/lark-user` command answers with that error instead, and says whether the gateway
+retries on its own or needs the fix and a `hermes gateway restart`.
 Pending review drafts survive a stop and can still be approved or rejected; revising needs the
 agent, so it waits until auto-reply is on again.
 A reset leaves pending drafts alone; revising one afterwards runs in the new session, with the
@@ -200,7 +203,7 @@ platforms:
       enabled: false
       scope: thread              # recent | thread (adds the mention's topic)
       limit: 20                  # 1-50 chat messages
-      hours: 24
+      hours: 24                  # a number of hours, or a duration such as 4h / 90m / 1d
       thread_limit: 20           # 0-50 topic messages
       msg_max_chars: 1000
       when: new_session          # new_session | always

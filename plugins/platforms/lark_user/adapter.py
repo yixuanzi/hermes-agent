@@ -36,7 +36,8 @@ from .adapter_hint import PLATFORM_HINT
 from .lark_user_cli import LarkCli, LarkCliError
 from .lark_user_config import ChatSettings, LarkUserSettings, SettingsError, load_settings
 from .lark_user_context import GroupContext, group_context
-from .lark_user_control import conversation_list, lark_user_command, register_live, unregister_live
+from .lark_user_control import (conversation_list, lark_user_command, profile_key, record_failure, register_live,
+                                unregister_live)
 from .lark_user_cursor import CursorStore
 from .lark_user_ids import TenantIds
 from .lark_user_intake import ChatRateLimit, Identity, drop_reason
@@ -128,6 +129,11 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._set_fatal_error(code, message, retryable=retryable)
         return False
 
+    def _set_fatal_error(self, code: str, message: str, *, retryable: bool) -> None:
+        super()._set_fatal_error(code, message, retryable=retryable)
+        # Every way this adapter goes down passes here; /lark-user reports it after the gateway drops us.
+        record_failure(getattr(self, "_owner_profile", None), message, retryable=retryable)
+
     # ── lifecycle ───────────────────────────────────────────────────────────
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
@@ -137,7 +143,7 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if self._review_bot is not None:  # pending drafts stay decidable while auto-reply is off
             self._tasks.append(asyncio.create_task(self._review_bot.consume(self._on_review_click)))
         self._active = False
-        register_live(self)
+        register_live(self, getattr(self, "_owner_profile", None))
         logger.info("lark_user: connected for %s; auto-reply is OFF until /lark-user start",
                     hash_for_log(self._me.open_id))
         return True
@@ -236,9 +242,7 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     # ── auto-reply switch (/lark-user) ─────────────────────────────────────
 
     def serves_profile(self, profile: Optional[str]) -> bool:
-        def norm(name: Optional[str]) -> str:
-            return (name or "").strip() or "default"
-        return self._me is not None and norm(profile) == norm(getattr(self, "_owner_profile", None))
+        return self._me is not None and profile_key(profile) == profile_key(getattr(self, "_owner_profile", None))
 
     def is_owner(self, source: Any) -> bool:
         """The user this plugin speaks for: a local session on this machine, or a Feishu/Lark sender
