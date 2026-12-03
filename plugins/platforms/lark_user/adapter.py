@@ -48,6 +48,7 @@ from .lark_user_render import render
 from .lark_user_review import CardPresenter, ReviewDesk, TextPresenter, parse_command
 from .lark_user_review_bot import APP_ID_ENV, APP_SECRET_ENV, ReviewBot
 from .lark_user_session import ThreadRoots, expiry_reason, labels_speakers, shape_source
+from .lark_user_silent import no_reply_reason, turn_instructions
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,10 @@ _FINAL_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("lark_user_fi
 _REVISION_PROMPT = (
     "[审核修订意见]\n这不是对方发来的新消息。{user_name} 审阅了你刚才拟好的回复草稿，要求修改：\n{notes}\n\n"
     "上一版草稿：\n<<<\n{content}\n>>>\n\n请按修改意见重写给对方的回复，只输出修改后的完整回复正文。"
+)
+_SILENT_REVISION_PROMPT = (
+    "[审核修订意见]\n这不是对方发来的新消息。你刚才判断这条消息无需回复（理由：{reason}），{user_name} 审阅后给出意见：\n"
+    "{notes}\n\n请按意见处理：需要回复对方时，只输出给对方的完整回复正文；仍然无需回复时，只返回 <silent> 结构。"
 )
 
 
@@ -518,7 +523,7 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             text=inb.text, message_type=MessageType.TEXT, source=source, message_id=inb.message_id,
             user_id=self._tenant_ids.of(inb.sender_id), user_name=inb.sender_name or None,
             timestamp=dt.datetime.fromtimestamp(inb.created_at or time.time()),
-            channel_prompt=chat.instructions or None,
+            channel_prompt=turn_instructions(chat.instructions),
             # Senders are third parties writing to the user, never operators of this gateway.
             allow_gateway_control=False,
         )
@@ -634,12 +639,15 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         # header, approvals) and, in a shared session, the [name] label the gateway puts on the text.
         if labels_speakers(source, self.config.extra):
             source = dataclasses.replace(source, user_name=self._me.name or None)
+        silent = draft.get("no_reply")
+        text = (_REVISION_PROMPT.format(user_name=self._me.name, notes=notes, content=draft.get("content", ""))
+                if silent is None else
+                _SILENT_REVISION_PROMPT.format(user_name=self._me.name, notes=notes, reason=silent or "未说明"))
         event = MessageEvent(
-            text=_REVISION_PROMPT.format(user_name=self._me.name, notes=notes, content=draft.get("content", "")),
-            message_type=MessageType.TEXT, source=source,
+            text=text, message_type=MessageType.TEXT, source=source,
             message_id=f"{anchor}#rev{revision}", reply_anchor_override=anchor or None,
             # The same system prompt as the conversation's other turns: a change would break its cache.
-            channel_prompt=chat.instructions or None,
+            channel_prompt=turn_instructions(chat.instructions),
             user_id=self._me.user_id or self._me.open_id, user_name=self._me.name or None, allow_gateway_control=False)
         logger.info("lark_user: revision %d for %s chat=%s", revision, anchor, hash_for_log(inb.chat_id))
         await self.handle_message(event)
@@ -695,6 +703,12 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             return SendResult(success=True, message_id=_DROPPED)
         review = self.settings.for_chat(chat_id).reply.delivery == "review" and chat_id != self._desk.chat_id
         draft = self._draft_for(chat_id, reply_to)
+        silent = no_reply_reason(content)
+        if silent is not None:
+            if not review:
+                logger.info("lark_user: the agent chose not to reply in %s", hash_for_log(chat_id))
+                return SendResult(success=True, message_id=_DROPPED)
+            draft["no_reply"] = silent  # the user still sees it, and can only revise it
         try:
             if review:
                 message_id = await self._desk.submit(draft, content)

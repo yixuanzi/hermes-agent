@@ -12,6 +12,9 @@ text  Fallback without a review app: the draft is posted to the user's own chat 
         /edit n <text>       send <text> instead of draft n
         /revise n <notes>    have the agent rewrite draft n following <notes>
         /list                list pending drafts
+
+A draft in which the agent chose not to reply (``no_reply``, see ``lark_user_silent``) shows its
+reason and can only be revised: there is no text to send, and leaving it alone means no reply.
 """
 
 from __future__ import annotations
@@ -26,12 +29,13 @@ from .lark_user_cli import LarkCli, LarkCliError, SentMessage
 from .lark_user_cursor import CursorStore
 from .lark_user_render import neutralize_mentions
 from .lark_user_review_bot import ReviewBot
-from .lark_user_review_card import ACTION_KEY, NOTES_FIELD, review_card
+from .lark_user_review_card import ACTION_KEY, NOTES_FIELD, choices, review_card
 
 logger = logging.getLogger(__name__)
 
 _COMMAND_RE = re.compile(r"^\s*/(send|drop|edit|revise|list)\b[ \t]*(\d+)?[ \t]*(.*)$", re.DOTALL | re.IGNORECASE)
 _SNIPPET = 200
+_TEXT_VERBS = {"send": "approve", "edit": "approve", "drop": "reject", "revise": "revise"}
 
 # (draft, content) -> error text, "" on success
 Deliver = Callable[[dict[str, Any], str], Awaitable[str]]
@@ -50,6 +54,11 @@ def parse_command(text: str) -> Optional[tuple[str, Optional[str], str]]:
 def _snippet(text: str) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= _SNIPPET else text[:_SNIPPET] + "…"
+
+
+def _summary(draft: dict[str, Any]) -> str:
+    silent = draft.get("no_reply")
+    return _snippet(draft["content"]) if silent is None else f"🤫 无需回复：{_snippet(silent or '未说明')}"
 
 
 class Presenter(Protocol):
@@ -113,17 +122,22 @@ class TextPresenter:
 
     async def show(self, number: str, draft: dict[str, Any]) -> SentMessage:
         origin = draft.get("origin") or {}
+        silent = draft.get("no_reply")
         lines = [
-            f"**📝 待审核回复 #{number}**",
+            f"**📝 待审核回复 #{number}**" if silent is None else f"**🤫 建议不回复 #{number}**",
             f"来自：{origin.get('sender_name') or origin.get('sender_id') or '?'}"
             + (f"（群：{origin['chat_name']}）" if origin.get("chat_name") else "（私聊）"),
             f"原消息：{_snippet(origin.get('text', ''))}",
         ]
         if draft.get("revision"):
             lines.append(f"第 {draft['revision']} 次修订，意见：{_snippet(draft.get('revision_note', ''))}")
-        lines += ["---", draft["content"], "---",
-                  f"`/send {number}` 发送 · `/drop {number}` 拒绝 · `/revise {number} 修改意见` 修订 · "
-                  f"`/edit {number} 新的回复内容` 改后发送"]
+        if silent is not None:
+            lines += ["---", f"判断无需回复，理由：{silent or '未说明'}", "---",
+                      f"不处理就不回复 · `/revise {number} 修改意见` 修订（需要回复或另作处理时）"]
+        else:
+            lines += ["---", draft["content"], "---",
+                      f"`/send {number}` 发送 · `/drop {number}` 拒绝 · `/revise {number} 修改意见` 修订 · "
+                      f"`/edit {number} 新的回复内容` 改后发送"]
         return await self.notice(neutralize_mentions("\n".join(lines)))
 
     async def settle(self, number: str, draft: dict[str, Any], state: str, note: str = "",
@@ -207,7 +221,7 @@ class ReviewDesk:
             return
         verb, number = str(value.get(ACTION_KEY) or ""), str(value.get("draft") or "")
         draft = self._store.draft(number)
-        if (verb not in {"approve", "revise", "reject"} or draft is None
+        if (draft is None or verb not in choices(draft)
                 or draft.get("review_msg") != event.get("message_id") or draft.get("review_chat") != event.get("chat_id")):
             logger.debug("lark_user: ignored review click %s on #%s", verb or "?", number or "?")
             return
@@ -228,14 +242,18 @@ class ReviewDesk:
         notice = getattr(self.presenter, "notice", None)
         if verb == "list":
             pending = sorted(self._store.drafts.items(), key=lambda kv: int(kv[0]))
-            body = "\n".join(f"#{n} → {(d.get('origin') or {}).get('sender_name') or '?'}：{_snippet(d['content'])}"
+            body = "\n".join(f"#{n} → {(d.get('origin') or {}).get('sender_name') or '?'}：{_summary(d)}"
                              for n, d in pending) or "没有待审核的回复"
             await notice(neutralize_mentions(body))
             return True
-        picked = number if number in self._store.drafts else (
-            None if number else max(self._store.drafts, key=int, default=None))
+        action, drafts = _TEXT_VERBS[verb], self._store.drafts
+        # Without a number: the newest draft this command can act on.
+        picked = number if number in drafts else (
+            None if number else max((n for n, d in drafts.items() if action in choices(d)), key=int, default=None))
         if picked is None:
             await notice(f"找不到待审核回复 #{number}" if number else "没有待审核的回复")
+        elif action not in choices(drafts[picked]):
+            await notice(f"#{picked} 是“无需回复”的判断，只能修订：`/revise {picked} 修改意见`")
         elif verb == "edit" and not rest:
             await notice(f"`/edit {picked} 新的回复内容`：缺少新内容")
         elif verb in {"send", "edit"}:

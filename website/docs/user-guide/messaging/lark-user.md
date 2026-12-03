@@ -124,6 +124,23 @@ has no buttons, and a failed send keeps them so you can retry.
 Drafts older than `review.ttl` expire. Set `reply.delivery: auto` (globally or per chat) to send
 replies directly.
 
+### When the agent chooses not to reply
+
+Every turn's system prompt tells the agent that a message which needs no answer (two colleagues
+deciding something between themselves, a decision only you can take) gets only
+`<silent>{"reason": "...", "action": "no_reply"}</silent>` back. When the answer carries that block
+with `"action": "no_reply"`:
+
+- **auto**: nothing is sent to the other person.
+- **review**: you still get a draft, titled 🤫 *建议不回复* with the agent's reason, and the only choice is
+  ✏️ **Revise**: there is no text to approve, and leaving it alone already means no reply. Your notes
+  and the reason go back into the conversation; a rewritten reply comes back as an ordinary draft,
+  another `no_reply` as another such draft. In text mode only `/revise n <notes>` acts on it, and
+  `/send`, `/drop` or `/edit` without a number pick the newest draft they can act on.
+
+Only `"action": "no_reply"` counts; the two fields are still read when the model's JSON is not
+strictly valid.
+
 ## Configuration reference
 
 All keys live under `platforms.lark_user` in `config.yaml`.
@@ -245,6 +262,17 @@ how to handle certain requests). It is added to the system prompt of every turn,
 included, and never written to the transcript; it stays the same for the whole conversation, so
 prompt caching is unaffected. `chats.<chat_id>.instructions` replaces the global text for that chat
 (`""` turns it off there). Changes apply after a gateway restart.
+
+A fixed standing prompt always comes first, before your `instructions` (or alone when they are
+empty); it is not configurable:
+
+```text
+代表主人自动处理回复消息。如果是无需回复的消息，仅返回如下结构：
+<silent>{"reason": "消息是 Alex Zhang @Leo Que 商量要不要语音，不是问 Guisheng；语音/拉会话这类决定留给本人，不代回。", "action": "no_reply"}</silent>
+```
+
+What happens when the agent answers that way is described under
+[When the agent chooses not to reply](#when-the-agent-chooses-not-to-reply).
 
 ```yaml
 platforms:

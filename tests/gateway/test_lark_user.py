@@ -817,13 +817,18 @@ async def test_without_a_tenant_user_id_the_sender_keeps_its_open_id(lark):
 
 @pytest.mark.asyncio
 async def test_instructions_ride_every_turn_of_a_chat_as_its_system_prompt(lark):
+    from plugins.platforms.lark_user.lark_user_silent import DEFAULT_INSTRUCTIONS
     adapter, events = await opened(lark, instructions="  只确认收到，不做任何承诺。\n",
                                    chats={"oc_dm2": {"instructions": "这是我老板，语气正式。"},
                                           "oc_dm3": {"instructions": ""}})
     lark.write(search_p2p=[msg("om_a"), msg("om_b", chat="oc_dm2", sender="ou_bob"),
                            msg("om_c", chat="oc_dm3", sender="ou_bob")])
     await adapter.poll_once("dm")
-    assert [e.channel_prompt for e in events] == ["只确认收到，不做任何承诺。", "这是我老板，语气正式。", None]
+    # The standing prompt comes first in every chat, the chat's own instructions after it.
+    assert [e.channel_prompt for e in events] == [f"{DEFAULT_INSTRUCTIONS}\n\n只确认收到，不做任何承诺。",
+                                                  f"{DEFAULT_INSTRUCTIONS}\n\n这是我老板，语气正式。",
+                                                  DEFAULT_INSTRUCTIONS]
+    assert "<silent>" in DEFAULT_INSTRUCTIONS and '"action": "no_reply"' in DEFAULT_INSTRUCTIONS
 
     # A revision is a turn of the same conversation: same system prompt, so its cached prefix holds.
     assert (await adapter.send("oc_dm1", "收到", reply_to="om_a")).success
@@ -1076,6 +1081,76 @@ async def test_card_review_needs_its_own_app(lark, monkeypatch, review_app):
     adapter3, _ = make_adapter(lark, review={"interactive": "card"})
     assert not await adapter3.connect()
     assert adapter3.fatal_error_code == "config_invalid"
+
+
+# ── <silent> no_reply: the agent chooses not to answer ──────────────────────
+
+SILENT = '<silent>{"reason": "Alex 和 Leo 在商量要不要语音，不是问我", "action": "no_reply"}</silent>'
+
+
+@pytest.mark.asyncio
+async def test_auto_delivery_sends_nothing_when_the_agent_chooses_not_to_reply(lark):
+    adapter, _ = await opened(lark, reply={"delivery": "auto"})
+    lark.write(search_p2p=[msg("om_q")])
+    await adapter.poll_once("dm")
+    # Model-written JSON is not always valid (an unescaped quote): the action still counts.
+    for answer in (SILENT, f"```\n{SILENT}\n```", '<silent>{"reason": "他说"语音"再定", "action": "no_reply"}</silent>'):
+        assert (await adapter.send("oc_dm1", answer, reply_to="om_q")).success
+    assert lark.sends() == [] and adapter._store.drafts == {}
+    # Any other action is not a decision to stay silent.
+    assert (await adapter.send("oc_dm1", '<silent>{"action": "reply"}</silent> 好的', reply_to="om_q")).success
+    assert len(lark.sends()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_silent_review_card_shows_the_reason_and_offers_revise_only(lark, review_app):
+    adapter, events = await opened(lark)
+    lark.write(search_p2p=[msg("om_q", text="要不要拉个语音？")])
+    await adapter.poll_once("dm")
+    assert (await adapter.send("oc_dm1", SILENT, reply_to="om_q")).success
+    (card,) = _cards(lark)
+    assert _buttons(card) == ["revise"] and any(n.get("name") == "revision" for n in _walk(card))
+    assert "建议不回复" in _text(card) and "不是问我" in _text(card) and "<silent>" not in _text(card)
+
+    for verb in ("approve", "reject"):  # never offered, so a click naming them does nothing
+        await adapter._on_review_click(click(verb))
+    assert lark.sends() == [] and _patched(lark) == [] and "1" in adapter._store.drafts
+
+    await adapter._on_review_click(click("revise", notes="回他：我下午三点后有空"))
+    revision = events[-1]
+    assert revision.message_id == "om_q#rev1" and "不是问我" in revision.text and "下午三点后有空" in revision.text
+    assert "修订中" in _text(_patched(lark)[-1])
+    await adapter.send("oc_dm1", "我下午三点后有空", reply_to="om_q")  # the rewrite is an ordinary draft
+    assert _buttons(_cards(lark)[-1]) == ["approve", "revise", "reject"]
+
+
+@pytest.mark.asyncio
+async def test_text_review_commands_cannot_send_or_drop_a_silent_draft(lark):
+    adapter, events = await opened(lark)
+    lark.write(search_p2p=[msg("om_q1"), msg("om_q2", chat="oc_dm2", sender="ou_bob")])
+    await adapter.poll_once("dm")
+    await adapter.send("oc_dm1", "draft one", reply_to="om_q1")
+    await adapter.send("oc_dm2", SILENT, reply_to="om_q2")
+    shown = lark.sends()[-1]["stdin"]
+    assert "建议不回复 #2" in shown and "不是问我" in shown and "/revise 2" in shown and "/send 2" not in shown
+
+    def command(mid, text):
+        lark.write(search_p2p=[msg(mid, chat="oc_self", sender="ou_me", text=text)])
+
+    for mid, text in (("om_c1", "/send 2"), ("om_c2", "/drop 2"), ("om_c3", "/edit 2 hi")):
+        command(mid, text)
+        await adapter.poll_once("dm")
+        assert "只能修订" in lark.sends()[-1]["stdin"]
+    assert set(adapter._store.drafts) == {"1", "2"}
+
+    command("om_c4", "/send")  # without a number: the newest draft that can be sent, not the silent one
+    await adapter.poll_once("dm")
+    assert [c["stdin"] for c in lark.sends() if c["args"][1] == "+messages-reply"] == ["[🤖 AI 代答] draft one"]
+
+    command("om_c5", "/revise 2 礼貌地说我晚点回复")
+    await adapter.poll_once("dm")
+    assert events[-1].message_id == "om_q2#rev1" and "礼貌地说我晚点回复" in events[-1].text
+    assert adapter._store.drafts == {}
 
 
 # ── /lark-user: in-memory auto-reply switch ─────────────────────────────────
