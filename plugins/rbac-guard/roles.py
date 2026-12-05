@@ -76,7 +76,7 @@ def _ensure_role_rules_file(path: Path) -> None:
     try:
         # "x" so a concurrent starter (plugin + Aegis) cannot overwrite a file the other just wrote.
         with path.open("x", encoding="utf-8") as handle:
-            handle.write(_ROLE_RULES_TEMPLATE.read_text(encoding="utf-8"))
+            handle.write(_ROLE_RULES_TEMPLATE.read_text(encoding="utf-8-sig"))
     except FileExistsError:
         pass
     except OSError as exc:

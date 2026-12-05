@@ -50,6 +50,20 @@ def test_role_rules_file_is_seeded_into_hermes_home_once(
     assert json.loads(rules_path.read_text(encoding="utf-8"))["dangerous_pattern"] == "customised"
 
 
+def test_a_bom_in_the_template_does_not_reach_the_seeded_rules_file(
+    rbac_roles: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows editors (PowerShell Set-Content, Notepad) save the example with a BOM; the seeded
+    # file is plain UTF-8, so any reader parses it, not only one that strips a BOM.
+    template = tmp_path / "role_rules.json.example"
+    template.write_bytes(b"\xef\xbb\xbf" + PLUGIN_ROLES.with_name("role_rules.json.example").read_bytes())
+    monkeypatch.setattr(rbac_roles, "_ROLE_RULES_TEMPLATE", template)
+    seeded = tmp_path / "fresh" / "role_rules.json"
+    rbac_roles._ensure_role_rules_file(seeded)
+    assert not seeded.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert json.loads(seeded.read_text(encoding="utf-8"))
+
+
 def test_role_lookup_reads_aegis_user_roles_dynamically(rbac_roles: ModuleType) -> None:
     assert rbac_roles.role_for("feishu", "u-1") == "user"
 

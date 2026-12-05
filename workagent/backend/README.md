@@ -142,7 +142,7 @@ python workagent/backend/main.py -p myprofile --module extcli
 
 `extcli` 特性：
 - 直接复用 `AIAgent` 对话循环，并通过 SessionDB 恢复上下文，不再手动维护 history
-- 输出默认写入 `/tmp/extcli_output`，输入继续通过当前终端读取，实现输入/输出通道分离
+- 输出默认写入 `/tmp/extcli_output`，输入继续通过当前终端读取，实现输入/输出通道分离 <!-- no-tmp: ok — the fixed path extcli writes for another terminal to tail -->
 - 支持用户输入、AI 流式输出、tool call 展示、tool result 摘要展示
 - tool result 最多显示前 50 个字符，超出部分以 `...` 省略
 - `main` 会话忙碌时拒绝新的主会话输入，不缓存待回放消息

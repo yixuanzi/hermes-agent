@@ -20,6 +20,7 @@ from workagent.backend.agent_runtime import (
 
 
 _CALLBACK_MISSING = object()
+# no-tmp: ok — a fixed, well-known path a second terminal tails (`tail -f`): the input/output split
 DEFAULT_EXTCLI_OUTPUT_PATH = Path("/tmp/extcli_output")
 _FAST_TURN_JOIN_TIMEOUT_SECONDS = 1.0
 

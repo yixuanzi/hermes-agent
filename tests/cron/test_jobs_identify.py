@@ -97,7 +97,7 @@ def test_a_no_agent_job_runs_its_script_with_the_owners_userenv(hermes_env):
     from cron.scheduler import run_job
     from tools.user_env_runtime import get_current_user_env_identity
 
-    (hermes_env / "scripts" / "env.sh").write_text('#!/bin/bash\necho "${CUSTOM_TOKEN:-missing}"\n')
+    (hermes_env / "scripts" / "env.sh").write_text('#!/usr/bin/env bash\necho "${CUSTOM_TOKEN:-missing}"\n')
     job = create_job(prompt=None, schedule="every 5m", script="env.sh", no_agent=True, deliver="local",
                      identify=dict(ALICE))
 
@@ -111,7 +111,7 @@ def test_a_public_job_script_does_not_see_any_users_env(hermes_env):
     from cron.jobs import create_job
     from cron.scheduler import run_job
 
-    (hermes_env / "scripts" / "env.sh").write_text('#!/bin/bash\necho "${CUSTOM_TOKEN:-missing}"\n')
+    (hermes_env / "scripts" / "env.sh").write_text('#!/usr/bin/env bash\necho "${CUSTOM_TOKEN:-missing}"\n')
     job = create_job(prompt=None, schedule="every 5m", script="env.sh", no_agent=True, deliver="local")
 
     assert run_job(job)[2].strip() == "missing"
@@ -139,7 +139,7 @@ def test_the_prerun_script_sees_the_owners_userenv(hermes_env):
 def test_the_monitor_script_runs_as_the_owner_and_a_bad_owner_fails_only_the_monitor(hermes_env):
     from cron.monitor import _run_monitor_source
 
-    (hermes_env / "scripts" / "watch.sh").write_text('#!/bin/bash\necho "${CUSTOM_TOKEN:-missing}"\n')
+    (hermes_env / "scripts" / "watch.sh").write_text('#!/usr/bin/env bash\necho "${CUSTOM_TOKEN:-missing}"\n')
 
     ok, output = _run_monitor_source({"id": "m1", "monitor_script": "watch.sh", "identify": dict(ALICE)})
     assert (ok, output.strip()) == (True, "abc123")
