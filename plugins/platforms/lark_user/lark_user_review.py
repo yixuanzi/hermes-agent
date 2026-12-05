@@ -29,7 +29,7 @@ from .lark_user_cli import LarkCli, LarkCliError, SentMessage
 from .lark_user_cursor import CursorStore
 from .lark_user_render import neutralize_mentions
 from .lark_user_review_bot import ReviewBot
-from .lark_user_review_card import ACTION_KEY, NOTES_FIELD, choices, review_card
+from .lark_user_review_card import ACTION_KEY, NOTES_FIELD, answered, choices, review_card
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +127,7 @@ class TextPresenter:
             f"**📝 待审核回复 #{number}**" if silent is None else f"**🤫 建议不回复 #{number}**",
             f"来自：{origin.get('sender_name') or origin.get('sender_id') or '?'}"
             + (f"（群：{origin['chat_name']}）" if origin.get("chat_name") else "（私聊）"),
-            f"原消息：{_snippet(origin.get('text', ''))}",
+            f"原消息：\n{answered(origin)}",
         ]
         if draft.get("revision"):
             lines.append(f"第 {draft['revision']} 次修订，意见：{_snippet(draft.get('revision_note', ''))}")

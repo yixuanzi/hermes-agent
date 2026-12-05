@@ -27,7 +27,7 @@ from typing import Any, Iterable
 
 from .lark_user_cli import LarkCli, LarkCliError
 from .lark_user_config import ContextSettings
-from .lark_user_normalize import Inbound
+from .lark_user_normalize import Inbound, flatten, parse_create_time, speaker_line
 
 logger = logging.getLogger(__name__)
 
@@ -43,17 +43,10 @@ class GroupContext:
                 if sender_id and (m.get("sender") or {}).get("id") == sender_id]
 
 
-def _clean(text: str, max_chars: int) -> str:
-    flat = " ".join(str(text or "").split()).replace("<", "‹").replace(">", "›")
-    return flat if not max_chars or len(flat) <= max_chars else flat[:max_chars] + "…"
-
-
 def _line(item: dict[str, Any], max_chars: int) -> str:
     sender = item.get("sender") or {}
-    name = _clean(sender.get("name") or sender.get("id") or "unknown", 64)
-    who = f"[bot] {name}" if sender.get("sender_type") == "app" else name
-    stamp = str(item.get("create_time") or "")[5:16]  # "YYYY-MM-DD HH:MM" -> "MM-DD HH:MM"
-    return f"[{stamp}] {who}: {_clean(item.get('content', ''), max_chars)}"
+    return speaker_line(parse_create_time(item.get("create_time")), sender.get("name") or sender.get("id") or "",
+                        flatten(item.get("content", ""), max_chars), bot=sender.get("sender_type") == "app")
 
 
 def _block(tag: str, items: Iterable[dict[str, Any]], *, skip: set[str], limit: int,

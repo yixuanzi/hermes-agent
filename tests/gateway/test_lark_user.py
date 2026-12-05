@@ -82,7 +82,7 @@ if args[:2] == ["im", "+messages-search"]:
     if "search" in fail:
         out(error=fail["search"])
     kind = args[args.index("--chat-type") + 1]
-    out({{"messages": state.get("search_" + kind, [])}})
+    out({{"messages": state.get("search_" + kind, [])[::-1]}})  # tests list oldest first; search answers newest first
 if args[:2] == ["im", "+chat-messages-list"]:
     out({{"messages": state.get("chat_history", [])}})
 if args[:2] == ["im", "+threads-messages-list"]:
@@ -124,6 +124,12 @@ def msg(mid, *, chat="oc_dm1", chat_type="p2p", sender="ou_alice", sender_type="
             "content": text, "create_time": _stamp(time.time() - age), "deleted": False, "msg_type": "text",
             "mentions": mentions, "thread_id": thread,
             "sender": {"id": sender, "sender_type": sender_type, "name": sender_name, "tenant_key": tenant}}
+
+
+def said(m, name=None):
+    """``m`` as a turn's text reads it: ``[MM-DD HH:MM] name: text``, continuation lines indented."""
+    stamp = dt.datetime.strptime(m["create_time"], "%Y-%m-%d %H:%M").strftime("%m-%d %H:%M")
+    return f"[{stamp}] {name or m['sender']['name']}: " + "\n  ".join(m["content"].splitlines())
 
 
 class FakeLark:
@@ -281,7 +287,7 @@ async def test_at_all_is_ignored_unless_opted_in(lark):
     adapter, events = await opened(lark)
     lark.write(search_group=[at_all, mention])
     await adapter.poll_once("mention")
-    assert [(e.message_id, e.text) for e in events] == [("om_me", "@Me Myself look")]
+    assert [(e.message_id, e.text) for e in events] == [("om_me", said(mention))]
 
     lark.write(search_group=[])
     adapter2, events2 = await opened(lark, poll={"sources": {"mention": {"include_at_all": True}}})
@@ -296,10 +302,11 @@ async def test_a_mention_keeps_who_it_addresses(lark):
     # a question to Bob, and would cut the head off any name that starts with theirs.
     text = "@Bob @Me Myself who takes this? ask @Me Myselfie too"
     adapter, events = await opened(lark)
-    lark.write(search_group=[msg("om_m", chat="oc_g1", chat_type="group", text=text,
-                                 mentions=[{"id": "ou_bob"}, {"id": "ou_me"}, {"id": "ou_myselfie"}])])
+    mention = msg("om_m", chat="oc_g1", chat_type="group", text=text,
+                  mentions=[{"id": "ou_bob"}, {"id": "ou_me"}, {"id": "ou_myselfie"}])
+    lark.write(search_group=[mention])
     await adapter.poll_once("mention")
-    assert [e.text for e in events] == [text]
+    assert [e.text for e in events] == [said(mention)]
 
 
 @pytest.mark.asyncio
@@ -675,7 +682,8 @@ async def test_images_and_files_reach_the_agent_as_cached_local_files(lark):
     adapter, events = await opened(lark)
     text = ('看下这个 [Image: img_v3_a]\n![Image](img_v3_b)\n<file key="file_v3_c" name="周报 &amp; 计划.pdf"/>\n'
             '<audio key="file_v3_d" duration="3s"/>')
-    lark.write(search_p2p=[msg("om_media", text=text)])
+    media = msg("om_media", text=text)
+    lark.write(search_p2p=[media])
     await adapter.poll_once("dm")
 
     (event,) = events
@@ -685,9 +693,9 @@ async def test_images_and_files_reach_the_agent_as_cached_local_files(lark):
     assert event.media_types == ["image/png", "image/png", "application/pdf"]
     assert event.media_filenames == ["", "", "周报 & 计划.pdf"]
     assert event.media_text_inlined == [False, False, False]
-    # The paths reach the agent through the gateway's attachment notes only: the text is untouched,
-    # and audio is not downloaded.
-    assert event.text == text
+    # The paths reach the agent through the gateway's attachment notes only: the message text is kept
+    # as sent, and audio is not downloaded.
+    assert event.text == said(media)
     assert {c["args"][c["args"].index("--message-id") + 1] for c in _downloads(lark)} == {"om_media"}
     assert {c["args"][c["args"].index("--file-key") + 1] for c in _downloads(lark)} == {
         "img_v3_a", "img_v3_b", "file_v3_c"}
@@ -701,33 +709,34 @@ async def test_a_resource_already_in_the_cache_is_not_downloaded_again(lark):
     adapter, events = await opened(lark)
     lark.write(search_p2p=[msg("om_1", text="[Image: img_v3_same]")])
     await adapter.poll_once("dm")
-    lark.write(search_p2p=[msg("om_2", text="again ![Image](img_v3_same)", sender="ou_bob", chat="oc_dm2")])
+    again = msg("om_2", text="again ![Image](img_v3_same)", sender="ou_bob", chat="oc_dm2")
+    lark.write(search_p2p=[again])
     await adapter.poll_once("dm")
 
     assert len(_downloads(lark)) == 1
-    assert events[1].media_urls == events[0].media_urls and events[1].text == "again ![Image](img_v3_same)"
+    assert events[1].media_urls == events[0].media_urls and events[1].text == said(again)
 
 
 @pytest.mark.asyncio
 async def test_a_failed_download_keeps_the_marker_and_still_starts_the_turn(lark):
     adapter, events = await opened(lark)
-    lark.write(fail={"download": {"type": "api", "message": "File not in msg"}},
-               search_p2p=[msg("om_x", text='<file key="file_v3_gone" name="a.docx"/> 帮我看看')])
+    gone = msg("om_x", text='<file key="file_v3_gone" name="a.docx"/> 帮我看看')
+    lark.write(fail={"download": {"type": "api", "message": "File not in msg"}}, search_p2p=[gone])
     await adapter.poll_once("dm")
     (event,) = events
-    assert event.text == '<file key="file_v3_gone" name="a.docx"/> 帮我看看' and event.media_urls == []
+    assert event.text == said(gone) and '<file key="file_v3_gone"' in event.text and event.media_urls == []
 
 
 @pytest.mark.asyncio
 async def test_a_burst_found_by_one_poll_is_one_turn_however_long_its_attachments_take(lark):
     from tests.waiting import async_wait_until
     adapter, events = await opened(lark, text_batch_delay_seconds=0.2)
-    lark.write(slow_download=2.0, search_p2p=[msg("om_1", text="帮我看下这张图", age=2),
-                                              msg("om_2", text="[Image: img_v3_slow]", age=1)])
+    burst = [msg("om_1", text="帮我看下这张图", age=2), msg("om_2", text="[Image: img_v3_slow]", age=1)]
+    lark.write(slow_download=2.0, search_p2p=burst)
     await adapter.poll_once("dm")
     await async_wait_until(lambda: events and not adapter._pending_text_batches, what="the batch is flushed")
     (event,) = events
-    assert event.text == "帮我看下这张图\n[Image: img_v3_slow]" and len(event.media_urls) == 1
+    assert event.text == "\n".join(map(said, burst)) and len(event.media_urls) == 1
 
 
 @pytest.mark.asyncio
@@ -829,17 +838,19 @@ async def test_without_a_tenant_user_id_the_sender_keeps_its_open_id(lark):
 
 @pytest.mark.asyncio
 async def test_instructions_ride_every_turn_of_a_chat_as_its_system_prompt(lark):
-    from plugins.platforms.lark_user.lark_user_silent import DEFAULT_INSTRUCTIONS
+    from plugins.platforms.lark_user.lark_user_silent import DEFAULT_INSTRUCTIONS, turn_instructions
     adapter, events = await opened(lark, instructions="  只确认收到，不做任何承诺。\n",
                                    chats={"oc_dm2": {"instructions": "这是我老板，语气正式。"},
                                           "oc_dm3": {"instructions": ""}})
     lark.write(search_p2p=[msg("om_a"), msg("om_b", chat="oc_dm2", sender="ou_bob"),
                            msg("om_c", chat="oc_dm3", sender="ou_bob")])
     await adapter.poll_once("dm")
-    # The standing prompt comes first in every chat, the chat's own instructions after it.
-    assert [e.channel_prompt for e in events] == [f"{DEFAULT_INSTRUCTIONS}\n\n只确认收到，不做任何承诺。",
-                                                  f"{DEFAULT_INSTRUCTIONS}\n\n这是我老板，语气正式。",
-                                                  DEFAULT_INSTRUCTIONS]
+    # The standing prompt (naming the user, whose own messages may ride in a turn) comes first in
+    # every chat, the chat's own instructions after it.
+    standing = turn_instructions("", owner="Me Myself")
+    assert [e.channel_prompt for e in events] == [f"{standing}\n\n只确认收到，不做任何承诺。",
+                                                  f"{standing}\n\n这是我老板，语气正式。", standing]
+    assert standing.startswith(DEFAULT_INSTRUCTIONS) and "Me Myself" in standing
     assert "<silent>" in DEFAULT_INSTRUCTIONS and '"action": "no_reply"' in DEFAULT_INSTRUCTIONS
 
     # A revision is a turn of the same conversation: same system prompt, so its cached prefix holds.

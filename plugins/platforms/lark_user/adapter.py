@@ -40,9 +40,9 @@ from .lark_user_control import (conversation_list, lark_user_command, profile_ke
                                 unregister_live)
 from .lark_user_cursor import CursorStore
 from .lark_user_ids import TenantIds
-from .lark_user_intake import ChatRateLimit, Identity, drop_reason
+from .lark_user_intake import ChatRateLimit, Identity, drop_reason, own_aside
 from .lark_user_media import fetch_attachments
-from .lark_user_normalize import Inbound, to_inbound
+from .lark_user_normalize import Inbound, speaker_line, to_inbound
 from . import lark_user_overrides as overrides
 from .lark_user_poll import PollSchedule
 from .lark_user_render import render
@@ -115,6 +115,7 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._union_id = ""
         self._rate = ChatRateLimit(s.rate_limit_per_chat)
         self._origins: collections.OrderedDict[str, Inbound] = collections.OrderedDict()
+        self._batches: collections.OrderedDict[str, str] = collections.OrderedDict()  # turn's message id -> its text
         self._last_by_chat: dict[str, str] = {}
         self._turns: collections.Counter[str] = collections.Counter()  # chat_id -> turns in flight
         self._thread_roots = ThreadRoots(self._cli.thread_root)
@@ -464,33 +465,16 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         start = min(watermark if watermark is not None else now, now) - self.settings.poll.lookback
         items = await self._cli.search(chat_type="p2p" if source == "dm" else "group", start=_iso(start),
                                        at_me=source == "mention")
-        inbound = sorted(filter(None, (to_inbound(i, my_open_id=me.open_id) for i in items)),
-                         key=lambda m: m.created_at)
-        ready: list[Inbound] = []
-        for inb in inbound:
-            if store.is_seen(inb.message_id):
-                continue
-            if not primed:  # first run for this account: what is already there is history, not work
-                self._commit(source, inb)
-                continue
-            if self._is_review_command(source, inb):
-                self._commit(source, inb)  # at most once: a command has side effects
-                await self._desk.handle_text(inb.text)
-                continue
-            reason = drop_reason(inb, source, me=me, settings=self.settings, now=now,
-                                 dm_allowed=self._is_dm_allowed, group_allowed=self._is_group_allowed)
-            if reason is None and not self._rate.allow(inb.chat_id):
-                reason = "rate_limited"
-            if reason:
-                logger.debug("lark_user: skip %s (%s)", inb.message_id, reason)
-                self._commit(source, inb)
-            else:
-                ready.append(inb)
+        # Search lists newest first and create_time is minute-precision: reversed, the stable sort
+        # keeps a minute's messages in the order they were sent.
+        oldest_first = [m for m in (to_inbound(i, my_open_id=me.open_id) for i in reversed(items)) if m]
+        inbound = sorted(oldest_first, key=lambda m: m.created_at)
+        ready, asides = await self._triage(source, inbound, primed=primed, now=now)
         # Every turn is prepared before any is handed off: preparing one (attachments, topic root,
         # group context) can take longer than the text batch delay, which would otherwise flush a
         # sender's earlier message alone and turn one burst found by this poll into several turns.
         await self._tenant_ids.learn(ready)
-        events = [await self._prepare(inb) for inb in ready]
+        events = [await self._prepare(inb, asides.get(inb.message_id, [])) for inb in ready]
         for inb, event in zip(ready, events):
             await self._hand_off(event)
             self._commit(source, inb)
@@ -502,9 +486,49 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         store.prune(now)
         return len(ready)
 
+    async def _triage(self, source: str, inbound: list[Inbound], *, primed: bool,
+                      now: float) -> tuple[list[Inbound], dict[str, list[Inbound]]]:
+        """The unseen messages of ``inbound`` (oldest first) that become turns, and per turn the
+        user's own hand-typed messages that came after it in its chat (``own_aside``), oldest first.
+        Everything else is committed here: history, review commands, drops."""
+        me, ready = self._me, []
+        asides: dict[str, list[Inbound]] = {}
+        latest: dict[str, str] = {}  # chat id -> its newest message that became a turn
+        for inb in inbound:
+            if self._store.is_seen(inb.message_id):
+                continue
+            if not primed:  # first run for this account: what is already there is history, not work
+                self._commit(source, inb)
+                continue
+            if self._is_review_command(source, inb):
+                self._commit(source, inb)  # at most once: a command has side effects
+                await self._desk.handle_text(inb.text)
+                continue
+            if inb.chat_id in latest and own_aside(inb, source, me=me, settings=self.settings):
+                asides.setdefault(latest[inb.chat_id], []).append(inb)
+                self._commit(source, inb)
+                continue
+            reason = drop_reason(inb, source, me=me, settings=self.settings, now=now,
+                                 dm_allowed=self._is_dm_allowed, group_allowed=self._is_group_allowed)
+            if reason is None and not self._rate.allow(inb.chat_id):
+                reason = "rate_limited"
+            if reason:
+                logger.debug("lark_user: skip %s (%s)", inb.message_id, reason)
+                self._commit(source, inb)
+            else:
+                ready.append(inb)
+                latest[inb.chat_id] = inb.message_id
+        return ready, asides
+
     def _commit(self, source: str, inb: Inbound) -> None:
         self._store.mark_seen(inb.message_id)
         self._store.advance(source, inb.created_at)
+
+    def _line(self, inb: Inbound) -> str:
+        """How ``inb`` reads in a turn; the user's own messages under the name their standing prompt gives."""
+        mine = inb.sender_id == self._me.open_id and self._me.name
+        return speaker_line(inb.created_at, self._me.name if mine else inb.sender_name or inb.sender_id, inb.text,
+                            bot=inb.sender_type == "app")
 
     @property
     def _text_review(self) -> bool:
@@ -515,19 +539,21 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return (source == "dm" and self._text_review and bool(desk.chat_id) and inb.chat_id == desk.chat_id
                 and inb.sender_id == self._me.open_id and parse_command(inb.text) is not None)
 
-    async def _prepare(self, inb: Inbound) -> MessageEvent:
-        """The turn ``inb`` starts, with everything it needs fetched; not handed off yet."""
+    async def _prepare(self, inb: Inbound, asides: list[Inbound]) -> MessageEvent:
+        """The turn ``inb`` starts, with the user's own ``asides`` after it and everything it needs
+        fetched; not handed off yet. Its text is one ``speaker_line`` per message, oldest first."""
         self._origins[inb.message_id] = inb
         while len(self._origins) > _ORIGIN_CACHE:
             self._origins.popitem(last=False)
         self._last_by_chat[inb.chat_id] = inb.message_id
         chat = self.settings.for_chat(inb.chat_id)
         source = shape_source(self.build_source, inb, chat, thread_root=await self._thread_roots.root_for(inb, chat))
+        messages = [inb, *asides]
         event = MessageEvent(
-            text=inb.text, message_type=MessageType.TEXT, source=source, message_id=inb.message_id,
-            user_id=self._tenant_ids.of(inb.sender_id), user_name=inb.sender_name or None,
+            text="\n".join(self._line(m) for m in messages), message_type=MessageType.TEXT, source=source,
+            message_id=inb.message_id, user_id=self._tenant_ids.of(inb.sender_id), user_name=inb.sender_name or None,
             timestamp=dt.datetime.fromtimestamp(inb.created_at or time.time()),
-            channel_prompt=turn_instructions(chat.instructions),
+            channel_prompt=turn_instructions(chat.instructions, owner=self._me.name),
             # Senders are third parties writing to the user, never operators of this gateway.
             allow_gateway_control=False,
         )
@@ -538,20 +564,29 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             event.channel_context = context.text or None
         # The sender's files among the shown messages ride along: "here is the file", then "@you look".
         earlier = context.sent_by(inb.sender_id)
-        attachments = await fetch_attachments(self._cli, [*earlier, (inb.message_id, inb.text)])
+        attachments = await fetch_attachments(self._cli, [*earlier, *((m.message_id, m.text) for m in messages)])
         event.media_urls = [a.path for a in attachments]
         event.media_types = [a.media_type for a in attachments]
         event.media_filenames = [a.name for a in attachments]
         event.media_text_inlined = [False] * len(attachments)
-        logger.info("lark_user: turn for %s chat=%s (%d chars, %d attachment(s), %d earlier message(s) of the sender)",
-                    inb.message_id, hash_for_log(inb.chat_id), len(inb.text), len(attachments), len(earlier))
+        logger.info("lark_user: turn for %s chat=%s (%d chars, %d attachment(s), %d earlier message(s) of the sender, "
+                    "%d of the user's own)", inb.message_id, hash_for_log(inb.chat_id), len(inb.text),
+                    len(attachments), len(earlier), len(asides))
         return event
 
     async def _hand_off(self, event: MessageEvent) -> None:
         if self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(event)
         else:
-            await self.handle_message(event)
+            await self._dispatch_text_batch(event)
+
+    async def _dispatch_text_batch(self, event: MessageEvent) -> None:
+        """A turn leaves for the gateway: its text (every message batched into it, oldest first) is
+        what its review card shows as the messages it answers."""
+        self._batches[event.message_id] = event.text
+        while len(self._batches) > _ORIGIN_CACHE:
+            self._batches.popitem(last=False)
+        await super()._dispatch_text_batch(event)
 
     async def _open_conversation(self, event: MessageEvent, chat: ChatSettings) -> bool:
         """End the event's conversation if it went stale (``session.idle_reset`` / ``daily_reset_at``);
@@ -612,14 +647,17 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         anchor = reply_to or self._last_by_chat.get(chat_id, "")
         origin = self._origins.get(anchor)
         revision = self._revisions.pop(anchor, {})
+        earlier = revision.get("origin", {})
         return {
             "chat_id": chat_id, "reply_to": anchor,
-            # Everything a later revision needs to rebuild the conversation's source, even after a restart.
+            # Everything a later revision needs to rebuild the conversation's source, even after a restart,
+            # and the whole batch the turn answered ("batch"), as the agent read it.
             "origin": {
                 "message_id": origin.message_id, "sender_id": origin.sender_id, "sender_name": origin.sender_name,
                 "chat_type": origin.chat_type, "chat_name": origin.chat_name if origin.chat_type == "group" else "",
                 "thread_id": origin.thread_id, "tenant_key": origin.tenant_key, "text": origin.text,
-            } if origin else revision.get("origin", {}),
+                "batch": self._batches.get(anchor) or earlier.get("batch") or self._line(origin),
+            } if origin else earlier,
             **({"revision": revision["revision"], "revision_note": revision["notes"]} if revision else {}),
         }
 
@@ -651,7 +689,7 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             text=text, message_type=MessageType.TEXT, source=source,
             message_id=f"{anchor}#rev{revision}", reply_anchor_override=anchor or None,
             # The same system prompt as the conversation's other turns: a change would break its cache.
-            channel_prompt=turn_instructions(chat.instructions),
+            channel_prompt=turn_instructions(chat.instructions, owner=self._me.name),
             user_id=self._me.user_id or self._me.open_id, user_name=self._me.name or None, allow_gateway_control=False)
         logger.info("lark_user: revision %d for %s chat=%s", revision, anchor, hash_for_log(inb.chat_id))
         await self.handle_message(event)

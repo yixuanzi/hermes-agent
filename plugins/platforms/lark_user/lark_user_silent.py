@@ -25,9 +25,15 @@ _BLOCK_RE = re.compile(r"<silent>(.*?)</silent>", re.DOTALL | re.IGNORECASE)
 _FIELD_RE = r'"{}"\s*:\s*"((?:[^"\\]|\\.)*)"'
 
 
-def turn_instructions(instructions: str) -> str:
-    """The system-prompt text of a chat's turns: the standing prompt, then the chat's own ``instructions``."""
-    return "\n\n".join(part for part in (DEFAULT_INSTRUCTIONS, instructions) if part)
+# Who the user is in a turn's "[MM-DD HH:MM] name: text" lines: their own hand-typed messages ride along.
+_OWNER_NOTE = "消息逐条写成“[月-日 时:分] 发送者: 内容”；发送者是 {owner} 的，是主人本人已经发出的消息。"
+
+
+def turn_instructions(instructions: str, owner: str = "") -> str:
+    """The system-prompt text of a chat's turns: the standing prompt (naming the user ``owner``), then
+    the chat's own ``instructions``. Fixed per chat, so a conversation's cached prefix holds."""
+    standing = DEFAULT_INSTRUCTIONS + (f"\n{_OWNER_NOTE.format(owner=owner)}" if owner else "")
+    return "\n\n".join(part for part in (standing, instructions) if part)
 
 
 def no_reply_reason(text: str) -> Optional[str]:

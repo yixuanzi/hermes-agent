@@ -17,6 +17,7 @@ from .lark_user_render import neutralize_mentions
 ACTION_KEY = "lark_user_review"
 NOTES_FIELD = "revision"
 _DRAFT_LIMIT = 8000
+_BATCH_LIMIT = 3000
 _SNIPPET = 300
 _SILENT_TITLE = "🤫 建议不回复"
 _BUTTONS = {"approve": ("✅ 通过", "primary"), "revise": ("✏️ 修订", "default"), "reject": ("🚫 拒绝", "danger")}
@@ -41,6 +42,15 @@ def choices(draft: dict[str, Any]) -> tuple[str, ...]:
 def _snippet(text: str, limit: int = _SNIPPET) -> str:
     flat = " ".join((text or "").split())
     return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def answered(origin: dict[str, Any]) -> str:
+    """The messages a draft answers: every message batched into its turn, one ``[time] name: text``
+    line each as the agent read them (a draft from before batches were kept shows its first message)."""
+    batch = str(origin.get("batch") or "").strip()
+    if not batch:
+        return _snippet(origin.get("text", ""))
+    return batch if len(batch) <= _BATCH_LIMIT else batch[:_BATCH_LIMIT] + "…"
 
 
 def _button(verb: str, number: str) -> dict[str, Any]:
@@ -68,7 +78,7 @@ def review_card(number: str, draft: dict[str, Any], *, state: str = "pending", n
     origin = draft.get("origin") or {}
     where = f"群：{origin['chat_name']}" if origin.get("chat_name") else "私聊"
     head = [f"**来自**：{origin.get('sender_name') or origin.get('sender_id') or '?'}（{where}）",
-            f"**原消息**：{_snippet(origin.get('text', ''))}"]
+            f"**原消息**：\n{answered(origin)}"]
     if draft.get("revision"):
         head.append(f"**第 {draft['revision']} 次修订**，意见：{_snippet(draft.get('revision_note', ''), 200)}")
     content = str(draft.get("content") or "") if silent is None else f"**判断无需回复**，理由：{silent or '未说明'}"

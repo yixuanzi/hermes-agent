@@ -3,6 +3,7 @@
 ``drop_reason`` returns why a message is NOT dispatched (logged at DEBUG), or None to dispatch.
 The user's own messages never become turns: replies are sent under the user's name and would
 otherwise loop. The one exception, review commands in the user's own chat, is routed before this.
+What the user types by hand in a direct chat (``own_aside``) is read with the turn it follows instead.
 """
 
 from __future__ import annotations
@@ -28,6 +29,14 @@ def looks_like_own_reply(text: str, prefix: str) -> bool:
     marker = prefix.strip()
     head = text.lstrip()
     return bool(marker) and (head.startswith(marker) or head.startswith(f'<card title="{marker}'))
+
+
+def own_aside(inb: Inbound, source: str, *, me: Identity, settings: LarkUserSettings) -> bool:
+    """A message the user typed in a direct chat themselves: never a turn, but part of the one it
+    follows. What the plugin sent for them carries the reply prefix and is left out."""
+    prefix = settings.for_chat(inb.chat_id).reply.prefix
+    return (source == "dm" and inb.chat_type == "p2p" and inb.sender_id == me.open_id and not inb.deleted
+            and bool(inb.text.strip()) and not looks_like_own_reply(inb.text, prefix))
 
 
 def drop_reason(inb: Inbound, source: str, *, me: Identity, settings: LarkUserSettings, now: float,

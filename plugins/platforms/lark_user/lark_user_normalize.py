@@ -34,6 +34,23 @@ class Inbound:
     deleted: bool
 
 
+def flatten(text: str, max_chars: int = 0) -> str:
+    """One line of ``text``: whitespace runs collapsed, ``<``/``>`` defused so it cannot open or close
+    a block the agent reads; cut to ``max_chars`` (0 = whole)."""
+    flat = " ".join(str(text or "").split()).replace("<", "‹").replace(">", "›")
+    return flat if not max_chars or len(flat) <= max_chars else flat[:max_chars] + "…"
+
+
+def speaker_line(at: float, name: str, text: str, *, bot: bool = False) -> str:
+    """``[MM-DD HH:MM] name: text``, the one shape every message takes on its way to the agent: a
+    turn's own messages and the context shown with them. Only a message's first line starts at the
+    margin (the rest are indented) and the name is one line, so no text can forge another speaker's line."""
+    stamp = dt.datetime.fromtimestamp(at).strftime("%m-%d %H:%M") if at else "--"
+    who = flatten(name, 64) or "unknown"
+    body = "\n  ".join(str(text or "").strip().splitlines())
+    return f"[{stamp}] {'[bot] ' if bot else ''}{who}: {body}"
+
+
 def parse_create_time(value: Any) -> float:
     """``"2026-11-20 22:25"`` (local time) or epoch milliseconds -> epoch seconds; 0.0 if unknown."""
     text = str(value or "").strip()

@@ -102,8 +102,9 @@ a platform reconnect but not a gateway restart; the same owner check and profile
 With `reply.delivery: review` (the default) every reply waits for you. `review.interactive`
 picks how; unset, it is `card` when the review app is configured and `text` otherwise.
 
-**Cards.** The review bot sends you, in its chat with you, a card per draft: the sender, the
-original message, the draft, a notes box and three buttons.
+**Cards.** The review bot sends you, in its chat with you, a card per draft: the sender, every
+message the draft answers (the whole batch of its turn, oldest first, as the agent read it), the
+draft, a notes box and three buttons. A text-mode draft lists the same messages.
 
 | Button | Effect |
 |---|---|
@@ -236,12 +237,34 @@ and its "session reset" notice is not sent to Lark. A session with a turn in fli
 way. With `context.when: new_session`, each new session starts with the group's recent messages
 again. Set `idle_reset: 0` under `chats.<chat_id>.session` to keep one conversation going.
 
+### What a turn reads
+
+A turn's messages reach the agent one line each, oldest first, in the same shape as the group
+context lines:
+
+```text
+[12-04 13:28] Alice: Can we ship on Friday?
+[12-04 13:28] Guisheng: Let me check the schedule
+[12-04 13:29] Alice: OK, waiting for you
+```
+
+- The time is local `MM-DD HH:MM`. A message's second and later lines are indented, so no message
+  can forge another speaker's line. Messages sent within one minute keep the order they were sent in
+  (Lark reports minute-precision times; the order comes from the search).
+- **Your own words in a DM**: messages you typed yourself in that direct chat, found by the same
+  poll and sent after a message that starts a turn, join that turn in order under your Lark name;
+  the standing prompt tells the agent that name is yours. Messages starting with the reply prefix
+  were sent by the plugin and are left out. Your own messages never start a turn, and ones sent
+  before the turn's first message or found by a later poll are not added. Images and files in them
+  are attached like the turn's own.
+- A batched turn's reply quotes the batch's first message.
+
 ### Group context
 
 With `context.enabled`, an @mention reaches the agent with the group's recent messages (and, for
 `scope: thread`, the topic's) in `<group_messages>` / `<thread_messages>` blocks before the
-message. They are read as you, so any group you are in works. Each line is flattened and stripped
-of `<`/`>`, so a message cannot close or forge a block.
+message, one `[MM-DD HH:MM] name: text` line each. They are read as you, so any group you are in
+works. Each line is flattened and stripped of `<`/`>`, so a message cannot close or forge a block.
 
 Images and files the mention's sender posted among the shown messages are attached to the turn like
 the mention's own (see below), so "here is the report" followed by "@you take a look" works. Other
@@ -272,7 +295,11 @@ empty); it is not configurable:
 ```text
 代表主人自动处理回复消息。如果是无需回复的消息，仅返回如下结构：
 <silent>{"reason": "消息是 Alex Zhang @Leo Que 商量要不要语音，不是问 Guisheng；语音/拉会话这类决定留给本人，不代回。", "action": "no_reply"}</silent>
+消息逐条写成“[月-日 时:分] 发送者: 内容”；发送者是 Guisheng 的，是主人本人已经发出的消息。
 ```
+
+The name in the last line is your own Lark name (the lark-cli login): it tells the agent which lines
+of a turn are yours ([What a turn reads](#what-a-turn-reads)).
 
 What happens when the agent answers that way is described under
 [When the agent chooses not to reply](#when-the-agent-chooses-not-to-reply).
