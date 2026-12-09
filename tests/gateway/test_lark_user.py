@@ -38,15 +38,21 @@ state.setdefault("calls", []).append({{"args": args, "stdin": stdin,
                                        "env_has_secret": bool(os.environ.get("LARKSUITE_CLI_APP_SECRET"))}})
 def out(data=None, error=None):
     save()
-    payload = {{"ok": error is None, "data": data or {{}}}}
-    if error:
-        payload["error"] = error
-    print(json.dumps(payload))
+    if error:  # like lark-cli: the envelope goes to stderr, pretty-printed, stdout stays empty
+        sys.stderr.write(json.dumps({{"ok": False, "identity": "user", "error": error}}, indent=2) + "\n")
+        sys.exit(3)
+    print(json.dumps({{"ok": True, "data": data or {{}}}}))
     sys.exit(0)
 fail = state.get("fail", {{}})
 if args == ["config", "show"]:
     save()
     print(json.dumps({{"workspace": "hermes", "profile": "cli_user_app", "appId": "cli_user_app", "brand": "lark"}}))
+    sys.exit(0)
+if args == ["auth", "status"]:
+    save()
+    user = {{"status": state.get("user_status", "ready"), "openId": state["me"]["open_id"],
+             "message": "User identity: " + state.get("user_status", "ready")}}
+    print(json.dumps({{"appId": "cli_user_app", "identities": {{"bot": {{"status": "ready"}}, "user": user}}}}))
     sys.exit(0)
 if args[:3] == ["api", "GET", "/open-apis/authen/v1/user_info"]:
     if "user_info" in fail:
@@ -152,7 +158,13 @@ class FakeLark:
         tmp.replace(self.state_path)
 
     def sends(self) -> list[dict]:
-        return [c for c in self.read().get("calls", []) if c["args"][1:2] in (["+messages-reply"], ["+messages-send"])]
+        """What went out under the user's name (bot alerts are ``alerts()``)."""
+        return [c for c in self.read().get("calls", []) if c["args"][1:2] in (["+messages-reply"], ["+messages-send"])
+                and c["args"][c["args"].index("--as") + 1] == "user"]
+
+    def alerts(self) -> list[dict]:
+        return [c for c in self.read().get("calls", []) if c["args"][1:2] == ["+messages-send"]
+                and c["args"][c["args"].index("--as") + 1] == "bot"]
 
 
 @pytest.fixture
@@ -1518,6 +1530,22 @@ def test_open_policy_needs_allow_all_opt_in(monkeypatch):
 
 
 # ── /lark-user reply.<key>: reply settings changed in memory ────────────────
+
+@pytest.fixture(autouse=True)
+def _alerts_recorded(monkeypatch):
+    """Outage notices are recorded here, not sent; test_lark_user_health drives the real bot send.
+    A fault's "resume auto-reply on reconnect" is process memory: each test starts without one."""
+    from plugins.platforms.lark_user import lark_user_alert, lark_user_control
+    monkeypatch.setattr(lark_user_control, "_RESUME", {})
+    sent: list[str] = []
+
+    async def record(target, text, **kwargs):
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(lark_user_alert, "deliver", record)
+    return sent
+
 
 @pytest.fixture(autouse=True)
 def _no_reply_overrides():

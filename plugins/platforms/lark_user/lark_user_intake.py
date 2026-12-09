@@ -1,6 +1,7 @@
 """Which polled messages become turns.
 
-``drop_reason`` returns why a message is NOT dispatched (logged at DEBUG), or None to dispatch.
+``drop_reason`` returns why a message is NOT dispatched (logged at DEBUG; ``stale`` at INFO), or
+None to dispatch.
 The user's own messages never become turns: replies are sent under the user's name and would
 otherwise loop. The one exception, review commands in the user's own chat, is routed before this.
 What the user types by hand in a direct chat (``own_aside``) is read with the turn it follows instead.
@@ -64,13 +65,14 @@ def drop_reason(inb: Inbound, source: str, *, me: Identity, settings: LarkUserSe
         return "external"
     if looks_like_own_reply(inb.text, chat.reply.prefix):
         return "echo"
-    # create_time is minute-precision: allow one extra minute before calling a message stale.
-    if inb.created_at and now - inb.created_at > settings.max_message_age + 60:
-        return "stale"
     if source == "dm" and not dm_allowed(inb.sender_id):
         return "dm_policy"
     if source == "mention" and not group_allowed(inb.chat_id):
         return "group_policy"
+    # Last, so "stale" means it would have been answered had it come in time: an outage's
+    # recovery notice lists exactly those. create_time is minute-precision: one extra minute.
+    if inb.created_at and now - inb.created_at > settings.max_message_age + 60:
+        return "stale"
     return None
 
 

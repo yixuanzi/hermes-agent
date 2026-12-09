@@ -31,14 +31,16 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import cancel_task, hash_for_log
 from hermes_constants import display_hermes_home
 
-from . import gateway_env
+from . import gateway_env, lark_user_check
+from . import lark_user_alert as alerts
 from .adapter_hint import PLATFORM_HINT
 from .lark_user_cli import LarkCli, LarkCliError
 from .lark_user_config import ChatSettings, LarkUserSettings, SettingsError, load_settings
 from .lark_user_context import GroupContext, group_context
 from .lark_user_control import (conversation_list, lark_user_command, profile_key, record_failure, register_live,
-                                unregister_live)
+                                remember_resume, take_resume, unregister_live)
 from .lark_user_cursor import CursorStore
+from .lark_user_health import SourceHealth, overall
 from .lark_user_ids import TenantIds
 from .lark_user_intake import ChatRateLimit, Identity, drop_reason, own_aside
 from .lark_user_media import fetch_attachments
@@ -120,6 +122,15 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         self._turns: collections.Counter[str] = collections.Counter()  # chat_id -> turns in flight
         self._thread_roots = ThreadRoots(self._cli.thread_root)
         self._tenant_ids = TenantIds(self._cli)
+        # Outage notices go out as lark-cli's bot: the user identity is usually what broke.
+        self._alert_target = alerts.Target.from_extra(self._config_extra)
+        self._outage: Optional[alerts.Outage] = None  # resolved in _open, inside the profile's scope
+        self._health: dict[str, SourceHealth] = {}
+        self._awaiting: set[str] = set()  # sources whose next good poll ends an outage
+        self._missed: list[alerts.Missed] = []  # answerable messages dropped as stale, for the recovery notice
+        # The dm and mention loops once searched in the same instant, both making lark-cli refresh the
+        # user token; both refreshes were rate-limited and the login was gone. One search at a time.
+        self._search_lock = asyncio.Lock()
 
     @property
     def name(self) -> str:
@@ -132,8 +143,20 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
 
     def _set_fatal_error(self, code: str, message: str, *, retryable: bool) -> None:
         super()._set_fatal_error(code, message, retryable=retryable)
-        # Every way this adapter goes down passes here; /lark-user reports it after the gateway drops us.
-        record_failure(getattr(self, "_owner_profile", None), message, retryable=retryable)
+        # Every way this adapter goes down passes here; /lark-user reports it after the gateway drops
+        # us, the bot tells the user, and the adapter the gateway reconnects carries on if this one ran.
+        profile = getattr(self, "_owner_profile", None)
+        record_failure(profile, message, retryable=retryable)
+        if self._active and self._me is not None:
+            remember_resume(profile, self._me.open_id)
+        self._report(code, message, retryable=retryable)
+
+    def _report(self, code: str, message: str, *, retryable: bool) -> None:
+        if self._outage is not None:
+            self._post(self._outage.report(code, message, retryable=retryable))
+
+    def _post(self, notice: Optional[str]) -> None:
+        alerts.post(self._alert_target, notice, user_open_id=self._me.open_id if self._me else "")
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -144,13 +167,25 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         if self._review_bot is not None:  # pending drafts stay decidable while auto-reply is off
             self._tasks.append(asyncio.create_task(self._review_bot.consume(self._on_review_click)))
         self._active = False
-        register_live(self, getattr(self, "_owner_profile", None))
-        logger.info("lark_user: connected for %s; auto-reply is OFF until /lark-user start",
-                    hash_for_log(self._me.open_id))
+        profile = getattr(self, "_owner_profile", None)
+        register_live(self, profile)
+        if take_resume(profile, self._me.open_id):
+            # A fault took the previous adapter down while auto-reply ran: carry on, primed as it was,
+            # so what came in meanwhile is answered while fresh and listed as missed once stale.
+            self._start_polling(reprime=False)
+            self._awaiting = set(self._sources())
+            logger.info("lark_user: reconnected for %s; auto-reply resumes, polling %s",
+                        hash_for_log(self._me.open_id), ",".join(self._sources()))
+        else:
+            logger.info("lark_user: connected for %s; auto-reply is OFF until /lark-user start",
+                        hash_for_log(self._me.open_id))
+        if not self._awaiting:  # nothing has to poll first: an outage on record ends here
+            self._post(self._outage.resolve(active=self._active))
         return True
 
     async def _open(self) -> bool:
         """Resolve the Lark identity, take the account lock, load durable state; no polling yet."""
+        self._outage = alerts.Outage.for_profile()
         if self._settings_error:
             return self._fail("config_invalid", f"platforms.lark_user: {self._settings_error}", retryable=False)
         self._apply_overrides()
@@ -160,8 +195,9 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
             info = await self._cli.user_info()
         except LarkCliError as exc:
             if exc.kind in {"auth", "config", "missing"}:
+                # A rejected login heals by logging in: the gateway's reconnect picks it up, no restart.
                 return self._fail("auth_required", f"lark-cli user identity unavailable ({exc}); {_login_hint()}",
-                                  retryable=False)
+                                  retryable=exc.kind == "auth")
             return self._fail("cli_error", f"lark-cli user_info failed: {exc}", retryable=True)
         me = Identity(str(info.get("open_id") or ""), str(info.get("name") or ""), str(info.get("tenant_key") or ""),
                       str(info.get("user_id") or ""))
@@ -258,11 +294,15 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
     async def start_auto_reply(self) -> str:
         if self._active:
             return "lark_user 自动回复已经在运行。\n" + self.auto_reply_status()
-        self._active, self._active_since = True, time.time()
-        self._reprime = set(self._sources())  # what arrived while it was off is history
-        self._poll_tasks = [self._poll_task(name) for name in self._sources()]
+        self._start_polling(reprime=True)  # what arrived while it was off is history
         logger.info("lark_user: auto-reply ON, polling %s", ",".join(self._sources()))
         return "✅ lark_user 自动回复已开启（关闭期间收到的消息不会补回复）。\n" + self.auto_reply_status()
+
+    def _start_polling(self, *, reprime: bool) -> None:
+        self._active, self._active_since = True, time.time()
+        self._reprime = set(self._sources()) if reprime else set()
+        self._health = {name: SourceHealth() for name in self._sources()}
+        self._poll_tasks = [self._poll_task(name) for name in self._sources()]
 
     async def stop_auto_reply(self) -> str:
         if not self._active:
@@ -278,6 +318,7 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         tasks, self._poll_tasks = self._poll_tasks, []
         for task in tasks:
             await cancel_task(task)
+        self._health, self._awaiting, self._missed = {}, set(), []
 
     async def _halt_turns(self) -> int:
         """Drop queued input and interrupt every turn in flight through the gateway's own /stop,
@@ -330,14 +371,33 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                 + (f"，中断了 {interrupted} 个正在执行的任务" if interrupted else "")
                 + "。这个会话的下一条消息会从新会话开始。")
 
+    def _stale_after(self) -> float:
+        """How long a healthy source may go without a successful poll: two of its slowest periods."""
+        poll = self.settings.poll
+        slowest = max(poll.idle_interval, poll.dm.interval, poll.mention.interval)
+        return 2 * slowest * (1 + poll.jitter) + self.settings.cli_timeout
+
+    def _status_head(self, now: float) -> list[str]:
+        if not self._active:
+            return ["状态：⚪ 已关闭", f"轮询来源：{', '.join(self._sources()) or '无'}"]
+        since = time.strftime("%m-%d %H:%M", time.localtime(self._active_since))
+        level = overall(self._health, now, self._stale_after())
+        state = {"red": "🔴 运行中，但轮询持续失败", "yellow": "🟡 运行中，但轮询有异常",
+                 "paused": "⏸ 运行中，当前不在 poll.active_hours 内"}.get(level or "", "🟢 运行中")
+        return [f"状态：{state}（{since} 起）", "轮询来源：" + ("" if self._health else "无"),
+                *(health.describe(source, now, self._stale_after()) for source, health in self._health.items())]
+
     def auto_reply_status(self) -> str:
         review = type(self._desk.presenter).__name__.replace("Presenter", "").lower() if self._desk else "?"
         delivery = self.settings.defaults.reply.delivery
-        lines = [f"状态：{'🟢 运行中' if self._active else '⚪ 已关闭'}"
-                 + (f"（{time.strftime('%m-%d %H:%M', time.localtime(self._active_since))} 起）" if self._active else ""),
-                 f"轮询来源：{', '.join(self._sources()) or '无'}",
+        now = time.time()
+        lines = [*self._status_head(now),
                  f"默认回复方式：{'审核后发送' if delivery == 'review' else '直接发送'}（审核呈现：{review}）",
                  f"待审核草稿：{len(self._store.drafts) if self._store else 0} 条"]
+        outage = self._outage.current() if self._outage is not None else {}
+        if outage.get("code"):
+            lines.append(f"未恢复的故障：{outage['code']}（{time.strftime('%m-%d %H:%M', time.localtime(outage['since']))}"
+                         f" 起{'，已通过机器人通知' if outage.get('told_at') else ''}）")
         if changed := self._overrides():
             lines.append(f"运行时修改的回复设置：{len(changed)} 项（/lark-user reply 查看，重启后恢复配置文件）")
         if not self._active:
@@ -432,28 +492,68 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         cfg = poll.dm if source == "dm" else poll.mention
         schedule = PollSchedule(interval=cfg.interval, idle_interval=poll.idle_interval, idle_after=poll.idle_after,
                                 jitter=poll.jitter, max_backoff=poll.max_backoff, active_hours=poll.active_hours)
+        health = self._health.setdefault(source, SourceHealth())
         while self._running:
             wait = schedule.wait_for_window(dt.datetime.now())
+            health.paused = bool(wait)
             if wait:
+                health.next_poll = time.time() + wait
                 await asyncio.sleep(wait)
                 continue
             try:
-                schedule.on_result(await self.poll_once(source))
+                found = await self.poll_once(source)
             except LarkCliError as exc:
                 if exc.kind == "auth":
-                    await self._park_for_auth(exc)
+                    if self._running:  # the other source may have parked us already
+                        await self._park_for_auth(exc)
                     return
                 schedule.on_error(exc.kind)
-                logger.warning("lark_user: %s poll failed (%s); retrying in backoff", source, exc.kind)
-            except Exception:
+                logger.warning("lark_user: %s poll failed (%s: %s); retrying in backoff", source, exc.kind, exc)
+                self._poll_failed(source, f"{exc.kind}: {exc}")
+            except Exception as exc:
                 schedule.on_error("api")
                 logger.exception("lark_user: %s poll crashed", source)
-            await asyncio.sleep(schedule.next_delay())
+                self._poll_failed(source, f"crash: {type(exc).__name__}: {exc}")
+            else:
+                schedule.on_result(found)
+                self._poll_ok(source)
+            delay = schedule.next_delay()
+            health.next_poll = time.time() + delay
+            await asyncio.sleep(delay)
+
+    def _poll_failed(self, source: str, error: str) -> None:
+        """A failed poll; past ``FAILING_AFTER`` without a success the source is failing: the bot
+        tells the user (again every few hours while it lasts) and the platform shows as retrying."""
+        health = self._health.setdefault(source, SourceHealth())
+        tripped = health.failed(error[:300], time.time())
+        if not health.failing:
+            return
+        message = (f"{source} 轮询自 {time.strftime('%m-%d %H:%M', time.localtime(health.failing_since))} 起"
+                   f"连续失败 {health.failures} 次，最近一次：{health.last_error}")
+        if tripped:
+            logger.error("lark_user: %s", message)
+            self._write_runtime_status_safe("poll_failing", platform_state="retrying", error_code="poll_failing",
+                                            error_message=message)
+            self._awaiting.add(source)
+        self._report("poll_failing", message, retryable=True)
+
+    def _poll_ok(self, source: str) -> None:
+        """A good poll. Once every source an outage was waiting on has had one, the outage ends: the
+        bot says so, with the messages it left unanswered (dropped as stale)."""
+        health = self._health.setdefault(source, SourceHealth())
+        if health.succeeded(time.time()) and not any(h.failing for h in self._health.values()):
+            self._write_runtime_status_safe("connected", platform_state="connected", error_code=None,
+                                            error_message=None)
+        self._awaiting.discard(source)
+        if not self._awaiting:
+            missed, self._missed = self._missed, []
+            self._post(self._outage.resolve(missed=missed))
 
     async def _park_for_auth(self, exc: LarkCliError) -> None:
-        # The expired token cannot send a notice either: surface it through runtime status only.
+        # The user token cannot send a notice: _set_fatal_error has the bot do it. Retryable: the
+        # gateway reconnects on its own backoff, so logging in again is all it takes, no restart.
         self._set_fatal_error("auth_required", f"lark-cli user token rejected ({exc}); {_login_hint()}",
-                              retryable=False)
+                              retryable=True)
         await self._notify_fatal_error()
 
     async def poll_once(self, source: str) -> int:
@@ -463,8 +563,9 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         watermark = store.watermark(source)
         primed = watermark is not None and source not in self._reprime
         start = min(watermark if watermark is not None else now, now) - self.settings.poll.lookback
-        items = await self._cli.search(chat_type="p2p" if source == "dm" else "group", start=_iso(start),
-                                       at_me=source == "mention")
+        async with self._search_lock:
+            items = await self._cli.search(chat_type="p2p" if source == "dm" else "group", start=_iso(start),
+                                           at_me=source == "mention")
         # Search lists newest first and create_time is minute-precision: reversed, the stable sort
         # keeps a minute's messages in the order they were sent.
         oldest_first = [m for m in (to_inbound(i, my_open_id=me.open_id) for i in reversed(items)) if m]
@@ -512,7 +613,13 @@ class LarkUserAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
                                  dm_allowed=self._is_dm_allowed, group_allowed=self._is_group_allowed)
             if reason is None and not self._rate.allow(inb.chat_id):
                 reason = "rate_limited"
-            if reason:
+            if reason == "stale":  # would have been answered in time: the outage's recovery notice lists it
+                logger.info("lark_user: skip %s (stale: %d min old)", inb.message_id, (now - inb.created_at) // 60)
+                self._missed.append(alerts.Missed(inb.created_at, inb.sender_name or inb.sender_id,
+                                                  f"群「{inb.chat_name or inb.chat_id}」" if inb.chat_type == "group"
+                                                  else "私聊"))
+                self._commit(source, inb)
+            elif reason:
                 logger.debug("lark_user: skip %s (%s)", inb.message_id, reason)
                 self._commit(source, inb)
             else:
@@ -789,6 +896,9 @@ def _never_auto_enabled(config) -> bool:
 
 
 def register(ctx):
+    ctx.register_cli_command(
+        name="lark_user", help="Lark personal auto-reply: `check` the lark-cli user login (for cron)",
+        setup_fn=lark_user_check.register_cli, handler_fn=lark_user_check.dispatch)
     ctx.register_command(
         "lark-user", lark_user_command,
         description="Lark personal auto-reply: start / stop / status (in memory; off after every gateway start), "

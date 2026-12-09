@@ -36,9 +36,10 @@ review) and **Reject** (no reply). Nothing goes to the other person until you ap
   `LARK_USER_INTERACTION_APP_ID=…` and `LARK_USER_INTERACTION_APP_SECRET=…`. Without a review
   app, review falls back to text commands.
 
-The user token expires if it is not refreshed (about a week). When `lark-cli` rejects it, the
-platform stops polling and reports `auth_required` in `hermes gateway status`; run
-`HERMES_HOME=~/.hermes lark-cli auth login` and restart the gateway.
+The user token expires if it is not refreshed (about a week), and a failed refresh can lose it.
+When `lark-cli` rejects it, the platform stops polling, reports `auth_required` in
+`hermes gateway status` and tells you through the bot ([When something breaks](#when-something-breaks));
+run `HERMES_HOME=~/.hermes lark-cli auth login` and the gateway reconnects on its own, no restart.
 
 ## Minimal setup
 
@@ -59,11 +60,13 @@ platform is connected but idle.
 |---|---|
 | `/lark-user start` | Starts polling. Whatever is already there, including messages that came in while it was off, is history: only messages that arrive afterwards are answered |
 | `/lark-user stop` | Stops polling, interrupts every turn in flight and drops queued input. While off nothing runs and nothing is produced: no reply, no review draft |
-| `/lark-user status` | Shows on/off, since when, the polled sources, the reply mode, pending drafts and how many reply settings were changed in memory |
+| `/lark-user status` | Shows on/off, since when, the reply mode, pending drafts, how many reply settings were changed in memory, and per polled source its health: last successful poll, failures in a row with the latest error, when it polls or retries next ([When something breaks](#when-something-breaks)) |
 | `/lark-user reset` | Lists the DMs and groups with live conversations: name, chat id (`oc_…`), how many, last activity |
 | `/lark-user reset <chat_id>` | Ends every live conversation of that DM or group, whatever scope cut it (per user, per topic, shared, or left over from an earlier scope). A turn still running in one is interrupted, and its stop notice is not sent to Lark. The chat's next message starts a fresh session, exactly as after an idle reset. Chat ids are case-sensitive |
 
-The switch lives in memory: every gateway start begins **off**. Only the user the plugin speaks
+The switch lives in memory: every gateway start begins **off**. A fault that takes `lark_user`
+down while it is on (an expired `lark-cli` login) does not turn it off: when the gateway reconnects
+it in the same process, for the same Lark account, it carries on. Only the user the plugin speaks
 for may flip it: a local session (CLI / TUI / desktop) or a Feishu/Lark sender with that user's
 union_id or open_id; anyone else is refused. Run it in a session served by the gateway that runs
 `lark_user` (a standalone `hermes` CLI process does not host it); it acts on the caller's profile.
@@ -74,6 +77,37 @@ Pending review drafts survive a stop and can still be approved or rejected; revi
 agent, so it waits until auto-reply is on again.
 A reset leaves pending drafts alone; revising one afterwards runs in the new session, with the
 previous draft and your notes but not the conversation before the reset.
+
+### When something breaks
+
+When `lark_user` stops working it tells you through the **bot** of `lark-cli`'s app: what usually
+breaks is the user identity itself (a lost or expired login), so the notice never goes out under
+your account. It goes to `alert_chat_id` (a group the bot is in) or, without one, to the bot's
+direct chat with you.
+
+- **Told at once:** a rejected login (`auth_required`), a source whose polls have failed for an
+  hour without one success (`poll_failing`), and any error the gateway does not retry
+  (`config_invalid`, `cli_missing`, ...). An error the gateway retries on its own (a network blip at
+  connect) is told once it has lasted an hour.
+- **Once per outage,** with a reminder every 6 hours while it lasts. When it ends you get a
+  recovery notice with how long it lasted and the messages it left unanswered: sender, time and
+  chat (never the text) of every message that would have been answered but was older than
+  `max_message_age` by the time polling came back. Messages still fresh then are answered as usual.
+- **A login needs no restart.** Log in again with `HERMES_HOME=<home> lark-cli auth login`; the
+  gateway's reconnect picks it up within about 5 minutes, and auto-reply carries on if it was on.
+- **`/lark-user status`** marks each source 🟢 healthy, 🟡 failing lately or quiet for longer than
+  two of its slowest poll periods, 🔴 failing for an hour, ⏸ outside `poll.active_hours`, and lists
+  an outage that has not ended yet.
+- **A check that needs no gateway.** The plugin cannot notice a lost login while the gateway is down
+  or auto-reply is off. `hermes lark_user check` reads `lark-cli`'s local login state (no network)
+  and, when the user identity is not `ready`, sends the same bot notice; it shares the outage
+  record with the gateway, so one outage is told once. Run it from cron on the gateway's host:
+
+  ```cron
+  */30 * * * * HERMES_HOME=/home/<user>/.hermes hermes lark_user check
+  ```
+
+  Exit status: `0` login ready, `1` not ready (told), `2` `lark-cli` itself failed.
 
 ### Changing reply settings without a restart
 
@@ -155,6 +189,7 @@ platforms:
     enabled: true
     cli_bin: lark-cli            # name on PATH or an absolute path
     lark_cli_profile: ""         # lark-cli --profile within its "hermes" workspace (one Lark account per Hermes profile)
+    alert_chat_id: ""            # group (oc_…, the lark-cli app's bot is in it) for outage notices; empty = the bot's DM with you
 
     # Who may trigger a reply
     dm_policy: allowlist         # allowlist | open | disabled

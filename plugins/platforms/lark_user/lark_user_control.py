@@ -1,8 +1,10 @@
 """``/lark-user start|stop|status``: switch auto-reply on and off while the gateway runs.
 
-The switch lives in memory only. Every gateway start (and every reconnect of the adapter) begins
-with auto-reply OFF: nothing is polled and nothing is answered until the user runs
-``/lark-user start``. Messages that arrive while it is off are history, never answered later.
+The switch lives in memory only. Every gateway start begins with auto-reply OFF: nothing is
+polled and nothing is answered until the user runs ``/lark-user start``. Messages that arrive while
+it is off are history, never answered later. A fault that takes the adapter down (an expired
+login) does not flip the switch: the adapter the gateway reconnects in the same process for the
+same Lark account picks up where the old one stopped (``remember_resume`` / ``take_resume``).
 
 ``/lark-user reset <chat_id>`` ends every live conversation of one chat (a DM or a group, whatever
 the isolation scope cut it into: per user, per topic, shared); without a chat id it lists them.
@@ -30,6 +32,7 @@ USAGE = ("用法：/lark-user start（开启自动回复）| stop（关闭）| s
          "| reply[.<项> <值> | --reset]（仅在内存中修改回复设置，重启后恢复配置文件）")
 _LIVE: weakref.WeakSet[Controllable] = weakref.WeakSet()
 _FAILED: dict[str, tuple[str, bool]] = {}  # profile -> (why its adapter is down, whether the gateway retries)
+_RESUME: dict[str, str] = {}  # profile -> open_id whose auto-reply was on when a fault took its adapter down
 
 
 class Controllable(Protocol):
@@ -57,6 +60,16 @@ def unregister_live(adapter: Controllable) -> None:
 
 def record_failure(profile: Optional[str], message: str, *, retryable: bool) -> None:
     _FAILED[profile_key(profile)] = (message, retryable)
+
+
+def remember_resume(profile: Optional[str], open_id: str) -> None:
+    _RESUME[profile_key(profile)] = open_id
+
+
+def take_resume(profile: Optional[str], open_id: str) -> bool:
+    """True once when ``open_id``'s auto-reply was on as a fault took this profile's adapter down;
+    another account logged in since starts OFF like a gateway start."""
+    return bool(open_id) and _RESUME.pop(profile_key(profile), None) == open_id
 
 
 def _not_running(profile: Optional[str]) -> str:

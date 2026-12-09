@@ -15,7 +15,7 @@
 
 1. [工作原理](#1-工作原理)
 2. [前置条件](#2-前置条件)
-3. [快速开始](#3-快速开始)（含 [开启 / 关闭自动回复](#31-开启--关闭自动回复lark-user)）
+3. [快速开始](#3-快速开始)（含 [开启 / 关闭自动回复](#31-开启--关闭自动回复lark-user)、[出故障时的通知与恢复](#32-出故障时的通知与恢复)）
 4. [审核模式怎么用](#4-审核模式怎么用)
 5. [配置项详解](#5-配置项详解)
 6. [常用配置示例](#6-常用配置示例)
@@ -108,7 +108,7 @@ lark-cli 搜索 ──► 过滤（自己/bot/@所有人/白名单/过期/限流
 
    插件只把凭证放进 lark-cli 子进程的环境变量，不会写入你的 lark-cli 配置，也不会出现在命令行参数里。审核 bot 通过 union_id 找到你，卡片发在审核 bot 和你的私聊里。
 
-5. 用户 token 约一周内不刷新就会过期。过期后插件会停止轮询，在 `hermes gateway status` 中显示 `auth_required`。此时 token 失效，也没法给你发提醒，需要你重新执行 `HERMES_HOME=~/.hermes lark-cli auth login`（不带 `HERMES_HOME` 会登录到另一个工作区，无效），然后重启 gateway。
+5. 用户 token 约一周内不刷新就会过期，也可能因刷新失败而丢失。这时插件停止轮询，在 `hermes gateway status` 中显示 `auth_required`，并用 lark-cli 应用的**机器人**通知你（用户 token 已经不能用了，见 3.2 节）。重新执行 `HERMES_HOME=~/.hermes lark-cli auth login`（不带 `HERMES_HOME` 会登录到另一个工作区，无效）即可，不需要重启 gateway：它会在几分钟内自动重连。
 
 ---
 
@@ -151,7 +151,7 @@ hermes gateway status         # 确认 lark_user 已连接
 |---|---|
 | `/lark-user start` | **开启**：开始轮询私聊和 @我。开启那一刻已有的消息（包括关闭期间收到的）都视为历史，不会补回复，只处理之后新来的消息。 |
 | `/lark-user stop` | **关闭**：停止轮询；中断所有正在执行的任务；丢弃排队中的消息。关闭期间不执行任何任务，不产生任何结果：不回复，也不生成审核草稿。 |
-| `/lark-user status`（或只发 `/lark-user`） | 查看当前状态：开 / 关、开启时间、轮询的来源、回复方式、待审核草稿数、运行时修改的回复设置数。 |
+| `/lark-user status`（或只发 `/lark-user`） | 查看当前状态：开 / 关、开启时间、回复方式、待审核草稿数、运行时修改的回复设置数，以及每个轮询来源的健康度：最近一次成功的时间、连续失败次数和最近的错误、下次轮询 / 重试的时间（见 3.2 节）。 |
 | `/lark-user reset` | 列出有进行中会话的私聊和群：名称、会话 ID（`oc_…`）、会话数、最近活动时间。 |
 | `/lark-user reset <会话 ID>` | **重置**这个私聊或群的全部进行中会话，见下方说明。 |
 | `/lark-user reply` | 列出当前生效的回复设置，标出运行时改过的项和配置文件里的值。 |
@@ -159,7 +159,7 @@ hermes gateway status         # 确认 lark_user 已连接
 | `/lark-user chats.<会话 ID>.reply.<项> <值>` | 只改某个私聊或群的这一项。 |
 | `/lark-user reply.<项> --reset` | 这一项恢复为配置文件里的值；`/lark-user reply --reset` 全部恢复。 |
 
-- **状态只在内存里**：gateway 每次启动（包括重启、平台重连）后都是**关闭**的，需要重新 `/lark-user start`。
+- **状态只在内存里**：gateway 每次启动（包括重启）后都是**关闭**的，需要重新 `/lark-user start`。例外：自动回复开着时，lark_user 因故障下线（例如 lark-cli 登录失效），gateway 在同一进程里为**同一个 Lark 账号**重连成功后，会自动接着运行，不需要再 `start`（见 3.2 节）。
 - **谁能执行**：只有插件所代表的**你本人**。具体是以下三种之一：本机的本地会话（CLI、TUI、桌面端）；Feishu/Lark 上 union_id 与 lark-cli 登录用户相同的发送者（跨应用识别，比如你在 Aegis 机器人私聊里发命令）；open_id 相同的发送者。其他人（例如能和同一个机器人对话的同事）执行会被拒绝。
 - **在哪里执行**：命令在 gateway 进程里执行，要在连到这个 gateway 的会话里发，例如 Hermes 的飞书机器人私聊、TUI 或桌面端。在独立运行的 `hermes` CLI 进程里执行，会提示 lark_user 不在本进程运行。
 - **多 profile**：命令只作用于发命令的会话所属 profile 的 lark_user。
@@ -178,6 +178,28 @@ hermes gateway status         # 确认 lark_user 已连接
   - 配置文件里 `chats.<chat_id>.reply` 单独设置过的项，不受全局修改影响，回复里会列出这些会话。
   - 把 `delivery` 从 `auto` 改为 `review` 时，如果之前没有任何会话需要审核，会补上审核所需的东西：配置了审核应用就启用审核卡片，否则启用承载文本审核命令的私聊轮询。
 - **关闭时已有的审核草稿**：仍然保留。你可以在关闭状态下对它们点“通过”或“拒绝”，这是你对已有结果的明确决定，不会触发 agent。但“修订”需要 agent 重新执行，关闭期间会被拒绝，卡片提示先开启。
+
+### 3.2 出故障时的通知与恢复
+
+lark_user 停止工作时，会**用 bot 身份**主动通知你。坏掉的通常正是用户身份（lark-cli 的用户登录丢失或过期），所以通知不走你本人的账号，而是用 lark-cli 同一个应用的机器人发送（应用凭证，与用户 token 无关）。
+
+- **发到哪里**：`alert_chat_id`（5.1 节）指定的群，机器人需要在群里；不配置时发到机器人和你的私聊。
+- **什么时候通知**：
+  - 立即通知：用户凭证失效（`auth_required`）、轮询持续失败（`poll_failing`：某个来源连续失败、超过 1 小时没有一次成功），以及 gateway 不会自动重试、需要你修正的错误（例如配置错误 `config_invalid`、找不到 lark-cli `cli_missing`）。
+  - gateway 会自动重试的临时错误（例如启动时网络抖动 `cli_error`），持续 1 小时仍未恢复才通知。
+  - 同一次故障只通知一次；一直没恢复的，每 6 小时提醒一次。
+- **恢复**：恢复后再发一条“已恢复”，写明停摆了多久，并列出停摆期间**漏处理的消息**（发送人、时间、所在会话，不含正文），由你决定是否跟进。“漏处理”指本来会自动回复、但恢复时已超过 `max_message_age` 而被丢弃的消息；不在白名单里、机器人发的等本来就不会回复的消息不算。恢复时还没过期的消息照常回复。
+- **登录失效不用重启 gateway**：重新登录（`HERMES_HOME=~/.hermes lark-cli auth login`）后，gateway 的重连最多约 5 分钟内就会成功。故障前自动回复是开着的，重连后自动接着运行；是关着的，仍然保持关闭。
+- **`/lark-user status`** 按来源显示轮询健康度：🟢 正常；🟡 最近有失败，或者太久没有成功（超过两个最慢的轮询周期）；🔴 持续失败；⏸ 不在 `poll.active_hours` 内。还有未恢复的故障时，会多一行“未恢复的故障”。
+- **定时巡检（不依赖 gateway）**：gateway 没运行、或者自动回复关着时，插件发现不了登录丢失。在运行 gateway 的机器上加一条 cron，每 30 分钟检查一次 lark-cli 的本地登录状态（不需要网络），用户身份不是 `ready` 就用 bot 身份通知；登录恢复后补一条“已恢复”。它和 gateway 共用同一份故障记录，同一次故障不会重复通知。
+
+  ```cron
+  */30 * * * * HERMES_HOME=/home/<用户>/.hermes hermes lark_user check
+  ```
+
+  退出码：`0` 登录正常，`1` 登录不可用（已通知），`2` lark-cli 本身调用失败。
+
+故障记录保存在 `<HERMES_HOME>/plugin-data/lark_user/alert.json`。
 
 ---
 
@@ -278,6 +300,7 @@ agent 返回 `<silent>{"reason": "…", "action": "no_reply"}</silent>` 时，�
 | `cli_bin` | str / `lark-cli` | lark-cli 可执行文件，可以写 PATH 中的名字或绝对路径。 |
 | `lark_cli_profile` | str / `""` | 传给 `lark-cli --profile`，选的是 **`hermes` 工作区里**的 profile（空表示该工作区当前生效的 profile）。不同 Hermes profile 可以绑定不同的 Lark 账号；同一个 Lark 账号同一时间只允许一个 Hermes profile 轮询，重复启动会被拒绝。 |
 | `cli_timeout` | 时长 / `60s` | 单次 lark-cli 调用的超时时间。 |
+| `alert_chat_id` | chat_id / `""` | 故障通知发到哪个群（`oc_…`，lark-cli 应用的机器人要在群里）。空表示发到机器人和你的私聊。见 3.2 节。 |
 
 ### 5.2 谁能触发回复（访问控制）
 
@@ -624,7 +647,9 @@ platforms:
 
 | 现象 | 排查 |
 |---|---|
-| `hermes gateway status` 显示 `auth_required` | 用户 token 过期或未登录，执行 `HERMES_HOME=~/.hermes lark-cli auth login` 后重启 gateway。只执行 `lark-cli auth login` 无效：它登录的是 `local` 工作区。 |
+| `hermes gateway status` 显示 `auth_required`，或收到机器人的 `auth_required` 通知 | 用户 token 丢失或过期。执行 `HERMES_HOME=~/.hermes lark-cli auth login`（先用 `HERMES_HOME=~/.hermes lark-cli auth status` 确认 `identities.user.status`），不需要重启 gateway：它在约 5 分钟内自动重连。只执行 `lark-cli auth login` 无效：它登录的是 `local` 工作区。 |
+| 收到机器人的 `poll_failing` 通知，或 `/lark-user status` 里某个来源是 🔴 / 🟡 | 轮询在出错，status 里有最近一次的错误。插件会一直按退避重试，恢复后会通知；具体原因看 gateway 日志里的 `lark_user: dm poll failed (…)`。 |
+| 出了故障却没有收到机器人通知 | 看 gateway 日志里的 `lark_user: alert could not be sent as the bot`：`alert_chat_id` 的群里没有这个机器人，或者应用的机器人能力没开。没配 `alert_chat_id` 时，通知发到机器人和你的私聊。 |
 | 终端里 `lark-cli whoami` 和 Hermes 里看到的应用 / 用户不一样 | 正常现象：Hermes 里有 `HERMES_HOME`，lark-cli 使用 `hermes` 工作区；终端里没有，使用 `local` 工作区。用 `HERMES_HOME=~/.hermes lark-cli whoami --as user` 查看插件实际使用的身份，或看 gateway 日志中的 `lark-cli workspace=…` 那一行。 |
 | 白名单里填了 open_id 却不触发 | 那个 open_id 可能是在 `local` 工作区（另一个应用）下查到的；在 `hermes` 工作区下重新查。 |
 | 显示 `config_invalid` | 配置有误，例如 `reply.prefix` 为空、枚举值拼错；具体原因见 gateway 日志。 |
@@ -634,7 +659,7 @@ platforms:
 | 执行 `/lark-user` 提示“只有……本人可以使用” | 发命令的人不是 lark-cli（`hermes` 工作区）登录的用户。用本人账号发送，或在本机 TUI / 桌面端发送。 |
 | 执行 `/lark-user` 提示“❌ lark_user 没能启动”或“⚠️ 暂时没有连上” | 这个 profile 的 lark_user 连接失败，提示里就是具体原因（例如配置值不合法、lark-cli 登录过期）。“没能启动”需要修正后执行 `hermes gateway restart`；“暂时没有连上”gateway 会自动重试。 |
 | 执行 `/lark-user` 提示“没有在这个 gateway / profile 里运行” | 当前会话不在运行 lark_user 的 gateway 进程里（例如独立的 `hermes` CLI），或者会话属于另一个 profile，或者 `platforms.lark_user.enabled` 没开。lark_user 连接失败时不会出现这条，而是显示上面那条具体错误。 |
-| 有人发消息但没有回复 | 打开 DEBUG 日志后，每条被跳过的消息都会记录原因：`self` / `bot` / `not_mentioned` / `at_all` / `dm_policy` / `group_policy` / `external` / `stale` / `echo` / `chat_disabled` / `rate_limited`。 |
+| 有人发消息但没有回复 | 打开 DEBUG 日志后，每条被跳过的消息都会记录原因：`self` / `bot` / `not_mentioned` / `at_all` / `dm_policy` / `group_policy` / `external` / `echo` / `chat_disabled` / `rate_limited`。`stale`（本来会回复，但拉到时已超过 `max_message_age`）记在 INFO 级别，并列进故障恢复通知。 |
 | 回复慢 | 正常延迟是 15–30 秒（索引延迟 + 轮询周期）；群上下文还会再加约 4 秒。 |
 | 显示 `review_app_error` | 审核应用凭证错误或机器人未发布 / 不可用；或者没有拿到你的 union_id。检查第 2 节第 4 步。 |
 | 收到审核卡片，点击后没有反应 | 检查审核应用是否已在“回调配置”中选择长连接并添加 `card.action.trigger`；gateway 日志中会出现 `review card listener` 相关报错；若日志提示 “already has N other event connection(s)”，说明还有别的进程连着这个应用。 |

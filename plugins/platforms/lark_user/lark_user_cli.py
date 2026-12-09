@@ -1,8 +1,9 @@
-"""Async ``lark-cli`` runner, always as the USER identity.
+"""Async ``lark-cli`` runner, as the USER identity (the bot identity only for ``lark_user_alert``).
 
 Message bodies go over stdin (``--markdown -`` / ``--text -`` / ``--content -``), never argv: a
 long reply would hit ARG_MAX and argv is visible to every local process. The CLI writes one JSON
-object per call; ``ok: false`` becomes a ``LarkCliError`` whose ``kind`` drives the poller's
+object per call: a result on stdout, or an ``ok: false`` envelope on STDERR with a non-zero exit
+and nothing on stdout. That envelope becomes a ``LarkCliError`` whose ``kind`` drives the poller's
 reaction (``auth`` parks the adapter, ``rate_limit`` backs off, the rest retries).
 """
 
@@ -13,6 +14,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Sequence
@@ -28,6 +30,7 @@ Runner = Callable[[Sequence[str], Optional[bytes], float, Optional[dict[str, str
 _AUTH_HINTS = ("token", "login", "unauthor", "authenticat", "expired", "scope", "permission")
 _MGET_LIMIT = 20  # message ids per im/v1/messages/mget call
 _RATE_HINTS = ("99991400", "rate limit", "frequency", "too many")
+_OBJECT_START = re.compile(r"^\{", re.MULTILINE)
 
 
 class LarkCliError(RuntimeError):
@@ -46,6 +49,21 @@ def classify_error(error: dict[str, Any]) -> str:
     if kind == "config":
         return "config"
     return "api"
+
+
+def _json_object(raw: bytes) -> Optional[dict[str, Any]]:
+    """The JSON object lark-cli printed, or None. Its stderr envelope is pretty-printed and may
+    follow other diagnostics, so the object can start on any line."""
+    text = raw.decode("utf-8", errors="replace")
+    decoder = json.JSONDecoder()
+    for start in _OBJECT_START.finditer(text):
+        try:
+            value, _ = decoder.raw_decode(text, start.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
 
 
 async def _run_subprocess(argv: Sequence[str], stdin: Optional[bytes], timeout: float,
@@ -99,16 +117,27 @@ class LarkCli:
                                                 env, cwd)
         except TimeoutError:
             raise LarkCliError("timeout", f"lark-cli {args[0]} {args[1] if len(args) > 1 else ''} timed out") from None
-        try:
-            payload = json.loads(out.decode("utf-8", errors="replace") or "{}")
-        except json.JSONDecodeError:
+        payload = _json_object(out) if out.strip() else {}
+        if code and (payload is None or "ok" not in payload):
+            # A failure's envelope is on stderr: reading only stdout made every error, an expired
+            # login included, an anonymous "api" failure that was retried forever.
+            payload = _json_object(err) or payload
+        tail = (err.decode("utf-8", errors="replace").strip().splitlines() or [""])[-1][:200]
+        if payload is None:
             logger.debug("lark_user: non-JSON lark-cli output (rc=%s): %r / %r", code, out[:500], err[:500])
-            raise LarkCliError("api", f"lark-cli returned non-JSON output (rc={code})") from None
+            raise LarkCliError("api", f"lark-cli returned non-JSON output (rc={code}) {tail}".rstrip())
         if not payload.get("ok", code == 0):
             error = payload.get("error") or {}
-            raise LarkCliError(classify_error(error), str(error.get("message") or f"lark-cli failed (rc={code})"))
+            message = str(error.get("message") or f"lark-cli failed (rc={code}) {tail}".rstrip())
+            subtype = str(error.get("subtype") or "")
+            raise LarkCliError(classify_error(error), f"{subtype}: {message}" if subtype else message)
         # Most commands wrap results in {"ok", "data"}; a few (whoami) print the object itself.
         return payload.get("data") or ({} if "ok" in payload else payload)
+
+    async def auth_status(self, *, env: Optional[dict[str, str]] = None) -> dict[str, Any]:
+        """lark-cli's local view of its identities (no network): ``identities.user.status`` is
+        ``ready`` while a user login is stored, and ``openId`` names that user even when it is not."""
+        return await self.call(["auth", "status"], env=env)
 
     # ── identity ────────────────────────────────────────────────────────────
 
